@@ -1,0 +1,643 @@
+---
+title: 'Methylkit_workflow_1b_filtering'
+author: "Yan"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    
+params:
+  workflow_name: "Methylkit_workflow_1_data_preparation_and_QC"
+  
+  #nextflow params
+  analysis_name: NULL
+  result_dir: NULL
+  pipeline_dir: NULL
+  input_dir: NULL
+  ref_dir: NULL
+  samplesheet: NULL
+  
+  #project
+  cov_group: NULL
+  treatment: NULL
+  subset_exp: NULL
+  genes_to_keep: NULL
+  sample_type: NULL
+  comparison_mode: NULL 
+  
+  #wf1b specific
+  min_cov: NULL
+  min_per_group: NULL
+  override_lo_count: NULL  
+  workflow1_dir: NULL
+  
+---
+
+# config 
+```{r}
+#load config for nf fun
+source(file.path(params$pipeline_dir, "setup_nf.R"))
+
+#resolve param
+min_per_group <- as.integer(params$min_per_group)
+
+#for interative run
+#source("setup_interative.R")
+```
+
+
+```{r}
+logfile <- file.path(logs_dir, "workflow1b.log")
+log_message("========== Workflow 1b started ==========", logfile)
+
+#stop message function
+fatal <- function(msg, logfile) {
+  log_message(msg, logfile)
+  stop(msg, call. = FALSE)
+}
+```
+
+# coverage policy settings
+```{r coverage-policy}
+# ------------------------------------------------------------
+# Coverage-dependent analysis policy
+# ------------------------------------------------------------
+
+# Safe param handling
+  cov_group <- params$cov_group
+  
+  if (is.null(cov_group) || length(cov_group) == 0) {
+    stop("params$cov_group is missing. It must be set via Nextflow.")
+  }
+
+cov_policy <- list()
+
+if (cov_group == "1-3") {
+
+  # -------------------------
+  # Run control
+  # -------------------------
+  cov_policy$run_cpg  <- TRUE    # exploratory CpG-level analysis
+  cov_policy$run_tile <- TRUE    # rely more on DMRs than DMCs
+
+  # -------------------------
+  # methylKit::methRead()
+  # -------------------------
+  cov_policy$min_read_count <- 1  # load raw data for descriptive stats
+
+  # -------------------------
+  # Coverage filtering
+  # -------------------------
+  cov_policy$lo_count <- 1
+  cov_policy$hi_perc  <- 99.9     # remove extreme high-coverage outliers
+
+  # -------------------------
+  # Normalization
+  # -------------------------
+  cov_policy$normalize_method <- "median"
+
+  # -------------------------
+  # Tiling (DMR-based analysis)
+  # -------------------------
+  cov_policy$tile_size    <- 1000  # 1000-2000
+  cov_policy$tile_step    <- 1000  # 1000-2000
+  cov_policy$tile_min_CpG <- 5     # relaxed CpG requirement (3-5 for 1x)
+  cov_policy$tile_lo_count  <-6    # 10-15
+
+  # -------------------------
+  # Variability filtering (SD-based)
+  # -------------------------
+  cov_policy$run_sd_filter <- FALSE
+  cov_policy$sd_cutoff_cpg  <- NULL   # adjust based on histogram inspection
+  cov_policy$sd_cutoff_tile <- NULL
+
+} else if (cov_group == "3-5") {
+
+  # -------------------------
+  # Run control
+  # -------------------------
+  cov_policy$run_cpg  <- TRUE      # reference CpG analysis
+  cov_policy$run_tile <- TRUE      # DMR-focused
+
+  # -------------------------
+  # methylKit::methRead()
+  # -------------------------
+  cov_policy$min_read_count <- 1
+
+  # -------------------------
+  # Coverage filtering
+  # -------------------------
+  cov_policy$lo_count <- 2
+  cov_policy$hi_perc  <- 99.9
+
+  # -------------------------
+  # Normalization
+  # -------------------------
+  cov_policy$normalize_method <- "median"
+
+  # -------------------------
+  # Tiling
+  # -------------------------
+  cov_policy$tile_size    <- 1000
+  cov_policy$tile_step    <- 1000
+  cov_policy$tile_min_CpG <- 8     # 5-10
+
+  # -------------------------
+  # Variability filtering
+  # -------------------------
+  cov_policy$run_sd_filter <- FALSE
+  cov_policy$sd_cutoff_cpg  <- NULL
+  cov_policy$sd_cutoff_tile <- NULL
+
+} else if (cov_group == "5-10") {
+
+  # -------------------------
+  # Run control
+  # -------------------------
+  cov_policy$run_cpg  <- TRUE      # high-confidence reference
+  cov_policy$run_tile <- TRUE      # primary DMR detection
+
+  # -------------------------
+  # methylKit::methRead()
+  # -------------------------
+  cov_policy$min_read_count <- 1
+
+  # -------------------------
+  # Coverage filtering
+  # -------------------------
+  cov_policy$lo_count <- 5        # 4-5
+  cov_policy$hi_perc  <- 99.9
+
+  # -------------------------
+  # Normalization
+  # -------------------------
+  cov_policy$normalize_method <- "median"
+
+  # -------------------------
+  # Tiling (overlapping to capture subtle differences)
+  # -------------------------
+  cov_policy$tile_size    <- 1000
+  cov_policy$tile_step    <- 500   # overlap improves sensitivity
+  cov_policy$tile_min_CpG <- 10    # 8-10
+
+  # -------------------------
+  # Variability filtering
+  # -------------------------
+  cov_policy$run_sd_filter <- FALSE
+  cov_policy$sd_cutoff_cpg  <- NULL
+  cov_policy$sd_cutoff_tile <- NULL
+  
+} else if (cov_group == ">10") {
+  # -------------------------
+  # Run control
+  # -------------------------
+  cov_policy$run_cpg  <- TRUE      # high-confidence reference
+  cov_policy$run_tile <- TRUE      # primary DMR detection
+
+  # -------------------------
+  # methylKit::methRead()
+  # -------------------------
+  cov_policy$min_read_count <- 1
+
+  # -------------------------
+  # Coverage filtering
+  # -------------------------
+  cov_policy$lo_count <- 10       # 8-10
+  cov_policy$hi_perc  <- 99.9
+
+  # -------------------------
+  # Normalization
+  # -------------------------
+  cov_policy$normalize_method <- "median"
+
+  # -------------------------
+  # Tiling (overlapping to capture subtle differences)
+  # -------------------------
+  cov_policy$tile_size    <- 500
+  cov_policy$tile_step    <- 500   # overlap improves sensitivity
+  cov_policy$tile_min_CpG <- 10    # 10-15
+
+  # -------------------------
+  # Variability filtering
+  # -------------------------
+  cov_policy$run_sd_filter <- TRUE
+  cov_policy$sd_cutoff_cpg  <- 2
+  cov_policy$sd_cutoff_tile <- 2
+
+} else {
+  fatal(
+  sprintf("Invalid cov_group: '%s'. Choose one of: '1-3', '3-5', '5-10', '>10'",
+          cov_group),
+  logfile
+)
+}
+
+```
+
+```{r}
+
+log_message("---- Coverage policy (resolved) ----", logfile)
+
+for (nm in names(cov_policy)) {
+  log_message(sprintf("%-20s : %s", nm, toString(cov_policy[[nm]])), logfile)
+}
+
+log_message("-----------------------------------", logfile)
+
+#---optional param overide----
+if (!is.null(params$override_lo_count)) {
+
+  cov_policy$lo_count <- params$override_lo_count
+  log_message(paste( "Workflow1 override: lo_count set to", cov_policy$lo_count), logfile)
+
+  }
+
+
+#---- Normalize integer-based coverage policy field----
+## specifically used for non-interactive R run by nextflow
+cov_policy <- within(cov_policy, {
+  min_read_count <- as.integer(min_read_count)  # methRead
+  lo_count       <- as.integer(lo_count)        # coverage filter
+  tile_size      <- as.integer(tile_size)       # tiling
+  tile_step      <- as.integer(tile_step)       # tiling
+  tile_min_CpG   <- as.integer(tile_min_CpG)    # tiling
+  min_per_group  <- as.integer(min_per_group)   # unite
+})
+
+stopifnot(
+  is.integer(cov_policy$min_read_count),
+  cov_policy$min_read_count >= 1L,
+  is.integer(cov_policy$lo_count),
+  is.integer(cov_policy$tile_size),
+  is.integer(cov_policy$tile_step),
+  is.integer(cov_policy$tile_min_CpG),
+  is.integer(cov_policy$min_per_group)
+)
+
+```
+
+
+# subset samplesheet
+```{r, message=TRUE}
+# read master samplesheet
+samplesheet <- read.csv(params$samplesheet)
+
+# resolve file paths: from analysis_dir to input_dir
+samplesheet$file <- file.path(params$input_dir, samplesheet$file)
+
+log_message("===Sample Subsetting===", logfile)
+log_message(paste0("subset_exp: ", params$subset_exp), logfile)
+log_message(paste0("sample_type: ", params$sample_type), logfile)
+log_message(paste0("raw genes_to_keep: ", params$genes_to_keep), logfile)
+
+# list handlling
+genes_to_keep <- strsplit(params$genes_to_keep, ",\\s*")[[1]]
+log_message(paste0("parsed genes_to_keep: ", paste(genes_to_keep, collapse=",")), logfile)
+
+# subset samples of interests
+if(!is.null(params$subset_exp)) {
+  samplesheet <- samplesheet %>% 
+    filter(exp == params$subset_exp,                            #exp
+           type == params$sample_type,                          #sample type
+           gene %in% genes_to_keep,
+           median_cov > params$min_cov)                         #median coverage
+           
+}
+
+# Check file existence and report
+missing_files <- samplesheet$file[!file.exists(samplesheet$file)]
+
+if (length(missing_files) > 0) {
+   fatal(paste("Missing input files:",paste(missing_files, collapse = "\n"),sep = "\n"), logfile)
+  }
+# export
+readr::write_csv(samplesheet, file.path(tables_dir, paste0("samplesheet_checked_", params$analysis_name, ".csv")))
+
+# assign genotype factor levels for per-genotype filter
+if (params$comparison_mode == "pairwise") {
+  samplesheet$genotype  <- factor(samplesheet$genotype, levels = c("WT", params$treatment))
+  samplesheet$treatment <- ifelse(samplesheet$genotype == "WT", 0, 1)
+} else if (params$comparison_mode == "multigroup") {
+  samplesheet$genotype  <- factor(samplesheet$genotype, levels = c("WT", "matKO", "mzKO"))
+  samplesheet$treatment <- rep(0, nrow(samplesheet))
+}
+
+```
+
+
+
+# process 2: run filter
+```{r run_filter}
+# ===============================
+# RUN FILTER (chr cleanup -> per-genotype filter -> SD filter)
+# ===============================
+
+log_message("===Run Filter===", logfile)
+
+# input RDS from workflow1_dir (passed from RUN_PREP_DATA)
+input_rds <- file.path(params$workflow1_dir, "rds")
+
+# count_cpgs helper
+count_cpgs <- function(obj) {
+  if (inherits(obj, "methylRawListDB")) {
+    return(sum(vapply(obj, function(x) x@num.records, numeric(1))))
+  }
+  if (inherits(obj, c("methylBaseDB", "methylRawDB"))) return(obj@num.records)
+  if (inherits(obj, c("methylBase", "methylRaw")))    return(nrow(obj))
+  fatal(paste("Unsupported object type:", paste(class(obj), collapse = ", ")), logfile)
+}
+
+# load counts for summary tables
+meth_raw_tmp     <- readRDS(file.path(input_rds, paste0(params$analysis_name, "_raw.rds")))
+meth_filt_tmp    <- readRDS(file.path(input_rds, paste0(params$analysis_name, "_filtered.rds")))
+meth_norm_tmp    <- readRDS(file.path(input_rds, paste0(params$analysis_name, "_normed.rds")))
+raw_count        <- count_cpgs(meth_raw_tmp)
+filtered_count   <- count_cpgs(meth_filt_tmp)
+normalized_count <- count_cpgs(meth_norm_tmp)
+rm(meth_raw_tmp, meth_filt_tmp, meth_norm_tmp); gc()
+
+# define valid chr
+valid_chr <- c(as.character(1:19), "X", "Y")
+
+valid_chr_tile <- if (grepl("MII", params$analysis_name)) {
+  paste(c(as.character(1:19), "X"), collapse=",")
+} else {
+  paste(as.character(1:19), collapse=",")
+}
+
+# select helper
+helper_script <- file.path(params$pipeline_dir, "select_helper.R")
+
+## ---- CpG filter ----
+if (isTRUE(cov_policy$run_cpg)) {
+
+  unite_file          <- file.path(input_rds, paste0(params$analysis_name, "_unite.rds"))
+  selected_unite_file <- file.path(rds_workflow, paste0(params$analysis_name, "_unite_selected.rds"))
+  sd_file             <- file.path(rds_workflow, paste0(params$analysis_name, "_SDfiltered.rds"))
+
+  log_message("Loading unite RDS", logfile)
+  meth_unite <- readRDS(unite_file)
+  log_message(paste0("unite class: ", class(meth_unite), ", nrow: ", count_cpgs(meth_unite)), logfile)
+
+
+  ## -- chr check --
+  bgz_file     <- meth_unite@dbpath
+  tbx          <- Rsamtools::TabixFile(bgz_file)
+  all_seqs     <- Rsamtools::seqnamesTabix(tbx)
+  invalid_seqs <- setdiff(all_seqs, valid_chr)
+  log_message(paste0("Invalid chr in unite (not removed): ", paste(invalid_seqs, collapse=",")), logfile)
+  keep_chr     <- rep(TRUE, count_cpgs(meth_unite))
+  rm(tbx, all_seqs, invalid_seqs); gc()
+
+  ## -- per-genotype filter (multigroup) --
+  if (params$comparison_mode == "multigroup") {
+
+    log_message("Multigroup: applying per-genotype CpG coverage filter", logfile)
+    min_per_genotype   <- 2L
+    genotypes_to_check <- levels(samplesheet$genotype)
+    keep <- rep(TRUE, count_cpgs(meth_unite))
+
+    for (g in genotypes_to_check) {
+      g_ids <- samplesheet$sample[samplesheet$genotype == g]
+      log_message(paste0("Checking genotype: ", g, " (", length(g_ids), " samples)"), logfile)
+      meth_sub <- reorganize(meth_unite, sample.ids = as.list(g_ids), treatment = rep(0L, length(g_ids)))
+      pm       <- percMethylation(meth_sub)
+      covered  <- rowSums(!is.na(pm)) >= min_per_genotype
+      keep     <- keep & covered
+      log_message(paste0(g, ": ", sum(covered), " / ", length(covered),
+                         " CpGs covered by >=", min_per_genotype, " sample(s)"), logfile)
+      rm(meth_sub, pm, covered); gc()
+    }
+
+    log_message(paste0("Per-genotype filter complete: ", sum(keep), " / ", length(keep), " CpGs retained"), logfile)
+
+    keep     <- keep & keep_chr
+    keep_idx <- which(keep)
+    rm(keep, keep_chr); gc()
+
+  } else {
+    # pairwise: all rows 
+    keep_idx <- seq_len(count_cpgs(meth_unite))
+    rm(keep_chr); gc()
+  }
+
+  if (params$comparison_mode == "multigroup") {
+    ## --CpGs: per-genotype and chr filter via select helper --
+    keep_idx_file <- file.path(rds_workflow, "keep_idx.rds")
+    saveRDS(keep_idx, keep_idx_file)
+    rm(keep_idx); gc()
+    
+    valid_chr_mg <- if (grepl("MII", params$analysis_name)) {
+      paste(c(as.character(1:19), "X"), collapse=",")
+    } else {
+      paste(as.character(1:19), collapse=",")
+    }
+    cmd <- paste(
+      "Rscript",
+      helper_script,
+      unite_file,
+      keep_idx_file,
+      selected_unite_file,
+      "multigroup",
+      valid_chr_mg
+    )
+
+    log_message(paste("Running select_helper (multigroup):", cmd), logfile)
+    exit_code <- system(cmd)
+    if (exit_code != 0) fatal("select_helper.R failed", logfile)
+    log_message("select_helper completed successfully", logfile)
+    rm(meth_unite); gc()
+
+  } else {
+    ## -- CpGs: chr filter via select_helper --
+    valid_chr_pairwise <- if (grepl("MII", params$analysis_name)) {
+      paste(c(as.character(1:19), "X"), collapse=",")
+    } else {
+      paste(as.character(1:19), collapse=",")
+    }
+    cmd <- paste(
+      "Rscript",
+      helper_script,
+      unite_file,
+      "NULL",
+      selected_unite_file,
+      "pairwise",
+      valid_chr_pairwise
+    )
+    log_message(paste("Running select_helper (pairwise):", cmd), logfile)
+    exit_code <- system(cmd)
+    if (exit_code != 0) fatal("select_helper.R failed", logfile)
+    log_message("select_helper completed successfully", logfile)
+    rm(meth_unite); gc()
+  }
+
+  meth_unite_selected <- readRDS(selected_unite_file)
+  log_message(paste0("Post-select class: ", class(meth_unite_selected), ", nrow: ", count_cpgs(meth_unite_selected)), logfile)
+
+
+  ## -- CpG SD filter --
+  if (isTRUE(cov_policy$run_sd_filter)) {
+    log_message("Computing CpG SD filter", logfile)
+    pm  <- percMethylation(meth_unite_selected)
+    sds <- matrixStats::rowSds(as.matrix(pm))
+    keep_idx <- which(sds > cov_policy$sd_cutoff_cpg)
+    meth_sd_filtered <- meth_unite_selected[keep_idx, ]
+  } else {
+    log_message("Skipping SD filter: meth_sd_filtered = meth_unite_selected", logfile)
+    meth_sd_filtered <- meth_unite_selected
+  }
+  saveRDS(meth_sd_filtered, sd_file)
+  log_message("SD-filtered RDS saved", logfile)
+
+  ## -- CpG summary table --
+  united_count      <- count_cpgs(meth_unite_selected)
+  sd_filtered_count <- count_cpgs(meth_sd_filtered)
+  df4 <- data.frame(
+    step = c("raw", "filtered", "normalized", "united", "SD_filtered"),
+    cpg_count = c(raw_count, filtered_count, normalized_count, united_count, sd_filtered_count),
+    pct_retained = round(100 * c(1, filtered_count/raw_count, normalized_count/raw_count,
+                                 united_count/raw_count, sd_filtered_count/raw_count), 2)
+  )
+  readr::write_csv(df4, file.path(tables_dir, paste0("methylBase_", params$analysis_name, "_CpG_summary.csv")))
+  log_message("CpG summary table saved", logfile)
+  rm(meth_unite_selected); gc()
+
+} # end run_cpg
+
+## ---- Tile filter ----
+if (isTRUE(cov_policy$run_tile)) {
+
+  tile_united_file   <- file.path(input_rds, paste0(params$analysis_name, "_tile_united.rds"))
+  tile_file          <- file.path(input_rds, paste0(params$analysis_name, "_tile.rds"))
+  selected_tile_file <- file.path(rds_workflow, paste0(params$analysis_name, "_tile_united_selected.rds"))
+  sd_file_tile       <- file.path(rds_workflow, paste0(params$analysis_name, "_tile_SDfiltered.rds"))
+
+  log_message("Loading tile_united RDS", logfile)
+  meth_tile_united <- readRDS(tile_united_file)
+  log_message(paste0("tile_united class: ", class(meth_tile_united), ", nrow: ", count_cpgs(meth_tile_united)), logfile)
+
+  ## -- per-genotype filter (multigroup only) --
+  if (params$comparison_mode == "multigroup") {
+
+    log_message("Multigroup: applying per-genotype tile coverage filter", logfile)
+    min_per_genotype   <- 2L
+    genotypes_to_check <- levels(samplesheet$genotype)
+    keep <- rep(TRUE, count_cpgs(meth_tile_united))
+
+    for (g in genotypes_to_check) {
+      g_ids <- samplesheet$sample[samplesheet$genotype == g]
+      log_message(paste0("Checking genotype: ", g, " (", length(g_ids), " samples)"), logfile)
+      meth_sub <- reorganize(meth_tile_united, sample.ids = as.list(g_ids), treatment = rep(0L, length(g_ids)))
+      pm       <- percMethylation(meth_sub)
+      covered  <- rowSums(!is.na(pm)) >= min_per_genotype
+      keep     <- keep & covered
+      log_message(paste0(g, ": ", sum(covered), " / ", length(covered),
+                         " tiles covered by >=", min_per_genotype, " sample(s)"), logfile)
+      rm(meth_sub, pm, covered); gc()
+    }
+
+    log_message(paste0("Per-genotype tile filter complete: ", sum(keep), " / ", length(keep), " tiles retained"), logfile)
+    keep_idx_tile <- which(keep)
+    rm(keep); gc()
+
+    keep_idx_tile_file <- file.path(rds_workflow, "keep_idx_tile.rds")
+    saveRDS(keep_idx_tile, keep_idx_tile_file)
+    rm(keep_idx_tile); gc()
+
+    cmd_tile <- paste(
+      "Rscript",
+      helper_script,
+      tile_united_file,
+      keep_idx_tile_file,
+      selected_tile_file,
+      "multigroup",
+      valid_chr_tile
+    )
+
+  } else {
+    ## pairwise: chr filter only
+    cmd_tile <- paste(
+      "Rscript",
+      helper_script,
+      tile_united_file,
+      "NULL",
+      selected_tile_file,
+      "pairwise",
+      valid_chr_tile
+    )
+  }
+
+  log_message(paste("Running select_helper (tile):", cmd_tile), logfile)
+  exit_code_tile <- system(cmd_tile)
+  if (exit_code_tile != 0) fatal("select_helper.R failed for tile", logfile)
+  log_message("select_helper tile completed successfully", logfile)
+  rm(meth_tile_united); gc()
+
+  meth_tile_selected <- readRDS(selected_tile_file)
+  log_message(paste0("Post-select tile class: ", class(meth_tile_selected), ", nrow: ", count_cpgs(meth_tile_selected)), logfile)
+
+  ## -- tile SD filter --
+  if (isTRUE(cov_policy$run_sd_filter)) {
+    log_message("Computing tile SD filter", logfile)
+    pm  <- percMethylation(meth_tile_selected)
+    sds <- matrixStats::rowSds(as.matrix(pm))
+    keep_idx <- which(sds > cov_policy$sd_cutoff_tile)
+    meth_sd_filtered_tile <- if (length(keep_idx) == 0) NULL else meth_tile_selected[keep_idx, ]
+  } else {
+    log_message("Skipping SD filter: meth_sd_filtered_tile = meth_tile_selected", logfile)
+    meth_sd_filtered_tile <- meth_tile_selected
+  }
+  saveRDS(meth_sd_filtered_tile, sd_file_tile)
+  log_message("Tile SD-filtered RDS saved", logfile)
+
+  ## -- tile summary table --
+  tile_count        <- count_cpgs(readRDS(tile_file))
+  tile_united_count <- count_cpgs(meth_tile_selected)
+  tile_sd_count     <- if (is.null(meth_sd_filtered_tile)) 0 else count_cpgs(meth_sd_filtered_tile)
+  df7 <- data.frame(
+    step = c("raw", "filtered", "normalized", "tiled", "tile_united", "tile_SD_filtered"),
+    cpg_count = c(raw_count, filtered_count, normalized_count, tile_count, tile_united_count, tile_sd_count),
+    pct_retained = round(100 * c(1, filtered_count/raw_count, normalized_count/raw_count,
+                                 tile_count/raw_count, tile_united_count/tile_count,
+                                 tile_sd_count/tile_count), 2)
+  )
+  readr::write_csv(df7, file.path(tables_dir, paste0("methylBase_", params$analysis_name, "_tile_summary.csv")))
+  log_message("tile summary table saved", logfile)
+  rm(meth_tile_selected); gc()
+
+} # end run_tile
+
+log_message("========== RUN FILTER COMPLETE ==========", logfile)
+
+```
+
+# Logging
+```{r logging, include=FALSE}
+# 1. Record session environment
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(logs_dir, "sessionInfo_workflow1b.txt")
+)
+
+# 2. Record user parameters
+yaml::write_yaml(
+  as.list(params),
+  file.path(logs_dir, "workflow1b_params.yaml")
+)
+
+# 3. Record workflow completion & outputs
+output_paths <- list(
+  Tables = tables_dir,
+  RDS    = rds_workflow
+)
+for (nm in names(output_paths)) {
+  log_message(paste(nm, "saved to:", output_paths[[nm]]), logfile)
+}
+
+log_message("========== Workflow 1b filtering completed successfully ==========", logfile)
+```
+
+# updated Tue May 19 09:07:30 CEST 2026
+# updated Tue May 19 09:07:44 CEST 2026
+# updated Tue May 19 09:08:29 CEST 2026

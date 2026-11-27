@@ -1,0 +1,1961 @@
+---
+title: "Methylkit_workflow_3_dmc_dmr_annotation"
+author: "Yan"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    
+params:
+  workflow_name: "Methylkit_workflow_3_dmc_dmr_annotation"
+  
+  #nextflow params
+  analysis_name: NULL
+  result_dir: NULL
+  pipeline_dir: NULL
+  input_dir: NULL
+  ref_dir: NULL
+
+  #nf input
+  workflow1_dir: NULL
+  wf2_report: NULL
+  workflow2_dir: NULL
+  
+  #project
+  cov_group: NULL
+  treatment: NULL
+  comparison_mode: NULL
+  
+---
+
+# 0. config
+```{r setup}
+#load config for nextflow run
+source(file.path(params$pipeline_dir, "setup_nf.R"))
+
+#resolve wf1 output
+workflow1_dir <- params$workflow1_dir
+rds_workflow1 <- file.path(workflow1_dir, "rds")
+
+#define wf2 output path 
+workflow2_dir <- params$workflow2_dir
+workflow2_tables_dir <- file.path(workflow2_dir, "tables")
+
+#comparison mode
+if (!is.null(params$comparison_mode) && params$comparison_mode == "multigroup") {
+  comparisons <- list(
+    WT_vs_matKO   = c("WT", "matKO"),
+    WT_vs_mzKO    = c("WT", "mzKO"),
+    matKO_vs_mzKO = c("matKO", "mzKO")
+  )
+} else {
+  comparisons <- NULL
+}
+
+```
+
+```{r}
+#log setup
+logfile <- file.path(logs_dir, "workflow3.log")
+log_message("========== Workflow3 started ==========", logfile)
+
+#stop message function
+fatal <- function(msg, logfile) {
+  log_message(msg, logfile)
+  stop(msg, call. = FALSE)
+}
+```
+
+
+# 1. coverage policy setting
+```{r coverage policy}
+# ------------------------------------------------------------
+# Coverage-dependent selection policy (Workflow 3)
+# ------------------------------------------------------------
+
+cov_policy <- list()
+
+if (params$cov_group == "1-3") {
+
+  cov_policy$tags <- c(
+    "cpg_fisher",
+    "tile_fisher"
+  )
+
+} else if (params$cov_group == "3-5") {
+
+  cov_policy$tags <- c(
+   # "cpg_logistic",
+    "cpg_fisher",
+    "tile_logistic"
+  )
+
+} else if (params$cov_group == "5-10") {
+
+  cov_policy$tags <- c(
+    "cpg_logistic",
+    "tile_logistic"
+  )
+
+} else if (params$cov_group == ">10") {
+
+  cov_policy$tags <- c(
+    "cpg_logistic",
+    "tile_logistic"
+  )
+
+} else {
+  stop("Invalid cov_group: ", params$cov_group)
+}
+
+cov_policy
+
+
+log_message("---- Coverage policy (resolved) ----", logfile)
+
+for (nm in names(cov_policy)) {log_message(sprintf("%s : %s", nm, toString(cov_policy[[nm]])), logfile)}
+
+log_message("-----------------------------------", logfile)
+
+```
+
+
+# 2. load annotation data 
+The used reference data is from UCSC or FANTOM5, which has been built in separately as gr and is ready to use.
+See the README for the expected reference files.
+
+```{r}
+log_message("load annotation data: gene_parts, TE, CpG features and enhancers", logfile)
+```
+
+
+```{r}
+source(file.path(params$pipeline_dir, "helpers", "load_reference_mm10.R"))
+ref <- load_reference_mm10(params$ref_dir)
+
+gene_parts  <- ref$gene_parts
+te_gr       <- ref$te_gr
+ltr_gr      <- ref$ltr_gr
+cpg_gr      <- ref$cpg_gr
+enhancer_gr <- ref$enhancer_gr
+
+#check
+class(gene_parts)
+class(te_gr)
+class(ltr_gr)
+class(cpg_gr)
+class(enhancer_gr)
+
+seqlevels(gene_parts)
+seqlevels(te_gr)
+seqlevels(ltr_gr)
+seqlevels(cpg_gr)
+seqlevels(enhancer_gr)
+```
+
+
+# 3. load dmr lists 
+```{r}
+log_message("load dmc/dmr bed files from workflow2 and convert to GRanges", logfile)
+```
+
+```{r}
+# 1. locate workflow2 dmr dir 
+dm_dirs <- file.path(workflow2_tables_dir, paste0("dm_", cov_policy$tags))
+
+# 2. import hyper/hypo bed file as dmr list
+bed_list <- setNames(lapply(dm_dirs, function(d) {
+  list.files(d, pattern = "(hypo|hyper).*\\.bed$", full.names = TRUE)
+}), cov_policy$tags)
+
+# in multigroup mode, re-key bed_list to include comparison name
+  # BED filename pattern: {analysis_name}_{comp_name}_{tag}_{dir}.bed
+  # e.g. myAnalysis_WT_vs_matKO_cpg_fisher_hyper.bed
+if (!is.null(params$comparison_mode) && params$comparison_mode == "multigroup") {
+  bed_list <- lapply(bed_list, function(beds) {
+    setNames(beds, sapply(beds, function(b) {
+      bn <- basename(b)
+      bn <- sub(paste0("^", params$analysis_name, "_"), "", bn)  # remove analysis prefix
+      bn <- sub("\\.(bed)$", "", bn)                              # remove extension
+      bn                                                          # e.g. WT_vs_matKO_cpg_fisher_hyper
+    }))
+  })
+  # flatten to named list keyed by comp_tag_dir
+  bed_list_flat <- unlist(bed_list, use.names = TRUE)
+  # rebuild as list keyed by comp_tag (without _hyper/_hypo)
+  comp_tags <- unique(sub("_(hyper|hypo)$", "", names(bed_list_flat)))
+  bed_list <- setNames(lapply(comp_tags, function(ct) {
+    beds <- bed_list_flat[grepl(paste0("^", ct, "_(hyper|hypo)$"), names(bed_list_flat))]
+    as.character(beds)
+  }), comp_tags)
+}
+
+stopifnot(all(lengths(bed_list) > 0))
+
+# 3. convert bed to gr list
+autosomes <- paste0("chr", 1:19)
+dmr_gr_list <- lapply(bed_list, function(beds) {
+
+  grs <- setNames(
+    lapply(beds, function(b) {
+
+      gr <- rtracklayer::import(b)
+
+      #----keep autosomes only for dmr----
+      keepSeqlevels(
+        gr,
+        intersect(seqlevels(gr), autosomes),
+        pruning.mode = "coarse"
+      )
+
+    }),
+    ifelse(
+      grepl("hypo", basename(beds)),
+      "hypo",
+      "hyper"
+    )
+  )
+
+  # drop empty GRanges
+  grs <- grs[vapply(grs, length, integer(1)) > 0]
+
+  grs
+})
+
+# 4. drop tags with no remaining DMRs
+before <- names(dmr_gr_list)
+dmr_gr_list <- Filter(length, dmr_gr_list)
+
+dropped <- setdiff(before, names(dmr_gr_list))
+
+if (length(dropped))
+  log_message(paste("Dropped tag without DMR:", paste(dropped, collapse=", ")), logfile)
+
+# 5. sanity check: no empty GRanges remain
+stopifnot(all(vapply(
+    dmr_gr_list,
+    function(x) all(vapply(x, length, integer(1)) > 0),
+    logical(1)
+  ))
+)
+
+```
+
+
+```{r}
+# log DMR counts
+for (name in names(dmr_gr_list)) {
+  for (dir in names(dmr_gr_list[[name]])) {
+    log_message(
+      sprintf(
+        "DMR set ready: %s_%s | n_ranges = %d",
+        name,
+        dir,
+        length(dmr_gr_list[[name]][[dir]])
+      ),
+      logfile
+    )
+  }
+}
+```
+
+# 4.annotate gene parts by annotateWithGeneParts()
+
+```{r}
+log_message("annotate gene parts by annotateWithGeneParts()", logfile)
+```
+
+```{r}
+ ## ---- gene-part-annotation ----
+
+annotate_gene_parts <- function(dmr_gr, gene_parts, base_name, tables_dir) {
+  
+ # annotate
+  ann <- tryCatch(
+    genomation::annotateWithGeneParts(
+      dmr_gr, 
+      gene_parts,
+      intersect.chr = TRUE),
+    error = function(e) NULL
+  )
+
+  if (is.null(ann)) return(NULL)
+
+  df <- as.data.frame(dmr_gr)
+  df$gene_part   <- ann@members
+  df$dist_to_TSS <- ann@dist.to.TSS
+
+  write.csv(
+    df,
+    file.path(
+      tables_dir,
+      paste0(params$analysis_name, "_", base_name, "_gene_parts.csv")
+    ),
+    row.names = FALSE
+  )
+
+  ann
+}
+
+```
+
+```{r}
+## ---- run-gene-part-annotation ----
+
+gene_part_ann <- list()
+
+for (name in names(dmr_gr_list)) {
+  for (dir in names(dmr_gr_list[[name]])) {
+
+    base_name <- paste(name, dir, sep = "_")
+    gene_part_ann[[base_name]] <- annotate_gene_parts(
+      dmr_gr    = dmr_gr_list[[name]][[dir]],
+      gene_parts = gene_parts,
+      base_name = base_name,
+      tables_dir = tables_dir
+    )
+  }
+}
+
+```
+
+```{r}
+log_message("annotateWithGeneParts() for gene parts complete: .csv saved", logfile)
+```
+
+# 5. annotate features: TE, CpG and Enhancer by findOverlaps() 
+
+```{r}
+log_message("annotate features- TE, CpG and enahncer -by findOverlaps()", logfile)
+```
+
+```{r}
+# check col names of gr
+colnames(mcols(cpg_gr))
+colnames(mcols(te_gr))
+colnames(mcols(enhancer_gr))
+```
+
+```{r}
+#---- overlap-with-full-metadata ----
+
+annotate_overlaps_full <- function(
+  dmr_gr,
+  feature_gr,
+  feature_name,
+  feature_cols = NULL,
+  base_name,
+  tables_dir
+) {
+
+  ov <- findOverlaps(dmr_gr, feature_gr)
+  if (length(ov) == 0) return(NULL)
+
+  dmr_df  <- as.data.frame(dmr_gr)[queryHits(ov), , drop = FALSE]
+  feat_df <- as.data.frame(feature_gr)[subjectHits(ov), , drop = FALSE]
+
+  ## keep selected feature metadata
+  if (!is.null(feature_cols)) {
+    feature_cols <- intersect(feature_cols, colnames(feat_df))
+    feat_df <- feat_df[, feature_cols, drop = FALSE]
+  }
+
+  ## prefix feature columns to avoid name collisions
+  colnames(feat_df) <- paste0(feature_name, "_", colnames(feat_df))
+
+  df <- cbind(
+    dmr_index = queryHits(ov),
+    dmr_df,
+    feat_df
+  )
+
+  write.csv(
+    df,
+    file.path(
+      tables_dir,
+      paste0(
+        params$analysis_name, "_",
+        base_name, "_",
+        feature_name, "_overlaps.csv"
+      )
+    ),
+    row.names = FALSE
+  )
+
+  df
+}
+
+## ---- enhancer-overlaps ----
+
+enhancer_overlap_results <- list()
+
+for (name in names(dmr_gr_list)) {
+  for (dir in names(dmr_gr_list[[name]])) {
+
+    base_name <- paste(name, dir, sep = "_")
+    dmr_gr <- dmr_gr_list[[name]][[dir]]
+
+    log_message(paste("Enhancer overlaps:", base_name), logfile)
+    
+    enhancer_overlap_results[[base_name]] <- annotate_overlaps_full(
+      dmr_gr       = dmr_gr,
+      feature_gr   = enhancer_gr,
+      feature_name = "enhancer",
+      feature_cols = NULL,   # keep ALL enhancer metadata
+      base_name    = base_name,
+      tables_dir   = tables_dir
+    )
+  }
+}
+
+
+## ---- run-CpG-overlaps ----
+cpg_overlap_results <- list()
+
+for (name in names(dmr_gr_list)) {
+  for (dir in names(dmr_gr_list[[name]])) {
+
+    base_name <- paste(name, dir, sep = "_")
+    dmr_gr <- dmr_gr_list[[name]][[dir]]
+    
+    log_message(paste("CpG overlaps:", base_name), logfile)
+
+    cpg_overlap_results[[base_name]] <- annotate_overlaps_full(
+      dmr_gr       = dmr_gr,
+      feature_gr   = cpg_gr,
+      feature_name = "CpG",
+      feature_cols = NULL,   # <-- keep all CpG metadata
+      base_name    = base_name,
+      tables_dir   = tables_dir
+    )
+  }
+}
+
+## ---- run-TE-overlaps ----
+te_overlap_results <- list()
+
+for (name in names(dmr_gr_list)) {
+  for (dir in names(dmr_gr_list[[name]])) {
+
+    base_name <- paste(name, dir, sep = "_")
+    dmr_gr <- dmr_gr_list[[name]][[dir]]
+
+    log_message(paste("TE overlaps:", base_name), logfile)
+
+    te_overlap_results[[base_name]] <- annotate_overlaps_full(
+      dmr_gr       = dmr_gr,
+      feature_gr   = te_gr,
+      feature_name = "TE",
+      feature_cols = NULL,  #c("repClass", "repFamily", "repName"),
+      base_name    = base_name,
+      tables_dir   = tables_dir
+    )
+  }
+}
+
+
+```
+
+```{r}
+log_message("findOverlaps() for TE, CpG and enahncer-completed: .csv saved", logfile)
+```
+
+
+# 6. summary and plot 
+
+ 
+```{r}
+## ---- Sum tile background coverage for enrichment analysis ----
+# exact tile dmr list 
+dmr_gr_list_tile <- dmr_gr_list[grepl("tile_", names(dmr_gr_list))]
+
+# load tile .rds from workflow1 and convert to gr
+tiles_sd <- readRDS(file.path(rds_workflow1,paste0(params$analysis_name, "_tile_SDfiltered.rds")))
+tiles_bg_gr <- as(tiles_sd, "GRanges")
+tiles_bg_gr <- reduce(tiles_bg_gr) # merge overlapping tiles if there are
+
+## ---- normalise tiles_bg_gr seqlevels (chr prefix) ----
+seqlevels(tiles_bg_gr) <- paste0("chr", seqlevels(tiles_bg_gr))
+
+# sum background bp
+bg_bp <- sum(width(tiles_bg_gr))
+
+log_message(
+  sprintf(
+    "Tile background (union of all tiles): %s bp across %d merged regions",
+    format(bg_bp, big.mark = ","),
+    length(tiles_bg_gr)
+  ),
+  logfile
+)
+```
+
+```{r}
+# ---- helper: parse group string into comparison + direction ----
+# Pairwise nm:   tile_fisher_hyper  / tile_logistic_hyper
+# Multigroup nm: WT_vs_matKO_tile_fisher_hyper
+#
+# Returns tibble with columns: group, direction, comparison
+# - direction:  "hyper" or "hypo"
+# - comparison: analysis_name (pairwise) or e.g. "WT_vs_matKO" (multigroup)
+
+parse_group <- function(group_str, analysis_name, comparison_mode) {
+
+  tile_tags   <- c("tile_fisher", "tile_logistic")
+  tag_pattern <- paste(tile_tags, collapse = "|")
+
+  tibble(group = group_str) %>%
+    mutate(
+      direction = case_when(
+        str_ends(group, "_hyper") ~ "hyper",
+        str_ends(group, "_hypo")  ~ "hypo",
+        TRUE                      ~ NA_character_
+      ),
+      comparison_raw = group %>%
+        str_remove("_(hyper|hypo)$") %>%
+        str_remove(paste0("_(", tag_pattern, ")$")),
+      comparison = if_else(
+        comparison_raw == "" | is.null(comparison_mode) | comparison_mode != "multigroup",
+        analysis_name,
+        comparison_raw
+      )
+    ) %>%
+    dplyr::select(group, direction, comparison)
+}
+```
+
+```{r}
+#----helper: add fisher test for enrichment---
+# runs fisher.test() once per row via run_fisher()
+# extracts OR, p_value, and exact 95% CI in a single call
+# CI is scaled from Fisher OR scale back to bp-ratio (enrichment) scale
+# only guard: any(mat < 0) catches negative cells - no min expected count
+# needed since Fisher exact test does not rely on chi-square approximation
+add_enrichment_stats <- function(df, scale_factor = 1000) {
+
+  # run fisher.test once per row, return or + p_value + CI as list
+  run_fisher <- function(obs, dmr, te, bg) {
+    te_not_in_dmr <- te - obs
+    bg_not_in_dmr <- bg - dmr
+    mat <- matrix(
+      c(obs, dmr - obs, te_not_in_dmr, bg_not_in_dmr - te_not_in_dmr),
+      nrow = 2
+    )
+    if (any(mat < 0)) {
+      return(list(or = NA_real_, p_value = NA_real_, ci_low = NA_real_, ci_high = NA_real_))
+    }
+    ft <- fisher.test(mat)
+    list(
+      or      = as.numeric(ft$estimate),
+      p_value = ft$p.value,
+      ci_low  = ft$conf.int[1],
+      ci_high = ft$conf.int[2]
+    )
+  }
+
+  df %>%
+    rowwise() %>%
+    mutate(
+      # scale bp counts to manageable integers for Fisher matrix
+      obs  = round(observed_bp / scale_factor),
+      dmr  = round(total_dmr_bp / scale_factor),
+      bg   = round(bg_bp / scale_factor),
+      te   = round(te_bp / scale_factor),
+      # run fisher once, store as list column
+      fisher_res = list(run_fisher(obs, dmr, te, bg)),
+      fisher_or  = fisher_res$or,
+      p_value    = fisher_res$p_value,
+      # scale CI from Fisher OR scale to bp-ratio (enrichment) scale
+      ci_low  = if (!is.na(fisher_res$or) && fisher_res$or > 0) {
+        enrichment * (fisher_res$ci_low  / fisher_res$or)
+      } else NA_real_,
+      ci_high = if (!is.na(fisher_res$or) && fisher_res$or > 0) {
+        enrichment * (fisher_res$ci_high / fisher_res$or)
+      } else NA_real_
+    ) %>%
+    dplyr::select(-fisher_res) %>%
+    ungroup() %>%
+    group_by(group) %>%
+    mutate(
+      # BH correction within each group
+      p_adj = p.adjust(p_value, method = "BH"),
+      sig = case_when(
+        p_adj < 0.001 ~ "***",
+        p_adj < 0.01  ~ "**",
+        p_adj < 0.05  ~ "*",
+        TRUE ~ ""
+      )
+    ) %>%
+    ungroup()
+}
+```
+
+
+# 6.1 gene part annotation: distribution of DMRs across gene parts
+Where do DMRs preferentially occur relative to genes (promoters, exons, introns, intergenic regions)?
+```{r}
+## ---- plot-gene-part-annotation ----
+
+for (nm in names(gene_part_ann)) {
+
+  ann <- gene_part_ann[[nm]]
+  if (is.null(ann)) next
+
+  #parts <- colnames(getMembers(ann))
+  parts <- c("promoter", "exon", "intron", "intergenic")
+  pal   <- workflow_colors(parts)
+
+  pdf(file.path(
+    figures_dir,
+    paste0(params$analysis_name, "_", nm, "_gene_parts.pdf")
+  ))
+
+  plotTargetAnnotation(
+    ann,
+    precedence = TRUE,
+    col = pal,
+    main = paste(params$analysis_name, nm, "- DMRs per gene part")
+  )
+
+  dev.off()
+}
+
+```
+
+```{r}
+log_message("plot: distribution of DMRs across gene parts", logfile)
+```
+
+# 6.1b gene parts enrichment (tiles)
+```{r}
+# ---- gene parts enrichment (tiles) ----
+# Background: bp per gene part within tile universe
+# Observed: bp per gene part within tile DMRs
+# Parts: promoters, exons, introns; intergenic derived as residual
+# TSSes excluded (point features, not meaningful for bp enrichment)
+
+log_message("gene parts enrichment (tiles): start", logfile)
+
+gp_parts <- c("promoters", "exons", "introns")
+
+## background: bp per gene part within tile universe
+gp_bg_bp <- lapply(gp_parts, function(part) {
+  bg_gr <- subsetByOverlaps(gene_parts[[part]], tiles_bg_gr, ignore.strand = TRUE)
+  merged_bp <- sum(width(reduce(bg_gr)))
+  log_message(
+    sprintf("Gene part background (%s): %s bp", part, format(merged_bp, big.mark = ",")),
+    logfile
+  )
+  data.frame(gene_part = part, te_bp = merged_bp)   # te_bp for add_enrichment_stats()
+}) %>%
+  bind_rows()
+
+# intergenic background: tile bp not covered by any of the three parts
+gp_any_bg <- Reduce(union, lapply(gp_parts, function(p) {
+  subsetByOverlaps(gene_parts[[p]], tiles_bg_gr, ignore.strand = TRUE)
+}))
+intergenic_bg_bp <- bg_bp - sum(width(reduce(gp_any_bg)))
+gp_bg_bp <- bind_rows(
+  gp_bg_bp,
+  data.frame(gene_part = "intergenic", te_bp = max(0, intergenic_bg_bp))
+)
+
+log_message(
+  paste(
+    "Gene part background bp:",
+    paste(gp_bg_bp$gene_part, format(gp_bg_bp$te_bp, big.mark = ","), sep = "=", collapse = " | ")
+  ),
+  logfile
+)
+
+all_gp_parts <- c(gp_parts, "intergenic")
+
+## observed: bp per gene part within tile DMRs
+gp_enrichment <- list()
+
+for (name in names(dmr_gr_list_tile)) {
+  for (dir in names(dmr_gr_list_tile[[name]])) {
+
+    nm <- paste(name, dir, sep = "_")
+
+    dmr_gr <- dmr_gr_list_tile[[name]][[dir]]
+    if (length(dmr_gr) == 0) next
+
+    total_dmr_bp <- as.numeric(sum(width(dmr_gr)))
+
+    # observed bp per named part
+    obs_bp <- lapply(gp_parts, function(part) {
+      ov <- findOverlaps(dmr_gr, gene_parts[[part]], ignore.strand = TRUE)
+      if (length(ov) == 0) return(data.frame(gene_part = part, observed_bp = 0, n_dmr_overlap = 0L))
+
+      dmr_hits  <- as.data.frame(dmr_gr)[queryHits(ov), c("seqnames", "start", "end")]
+      feat_hits <- as.data.frame(gene_parts[[part]])[subjectHits(ov), c("start", "end")]
+
+      overlap_bp <- dmr_hits %>%
+        mutate(
+          overlap_start = pmax(start, feat_hits$start),
+          overlap_end   = pmin(end,   feat_hits$end)
+        ) %>%
+        filter(overlap_end >= overlap_start) %>%
+        summarise(
+          observed_bp = {
+            gr <- GRanges(
+              seqnames = seqnames,
+              ranges   = IRanges(overlap_start, overlap_end)
+            )
+            sum(width(reduce(gr)))
+          }
+        ) %>%
+        pull(observed_bp)
+
+      data.frame(gene_part = part, observed_bp = overlap_bp, n_dmr_overlap = n_distinct(queryHits(ov)))
+    }) %>%
+      bind_rows()
+
+    # intergenic: residual bp not overlapping any named part
+    covered_bp     <- sum(obs_bp$observed_bp)
+    intergenic_bp  <- max(0, total_dmr_bp - covered_bp)
+    n_intergenic <- length(dmr_gr) - n_distinct(
+      unlist(lapply(gp_parts, function(p) {
+       queryHits(findOverlaps(dmr_gr, gene_parts[[p]], ignore.strand = TRUE))
+    }))
+    )
+    obs_bp <- bind_rows(
+      obs_bp,
+       data.frame(gene_part = "intergenic", observed_bp = intergenic_bp, n_dmr_overlap = max(0L, n_intergenic))
+    )
+
+    if (any(obs_bp$observed_bp) > total_dmr_bp + 1)
+      fatal("Gene parts observed_bp sum exceeds total_dmr_bp - double counting detected", logfile)
+
+    df <- obs_bp %>%
+      left_join(gp_bg_bp, by = "gene_part") %>%
+      mutate(
+        total_dmr_bp = total_dmr_bp,
+        n_dmr_total  = length(dmr_gr), 
+        bg_bp        = bg_bp,
+        expected_bp  = total_dmr_bp * te_bp / bg_bp,
+        enrichment   = observed_bp / expected_bp,
+        group        = nm,
+        gene_part    = factor(gene_part, levels = all_gp_parts)
+      )
+
+    gp_enrichment[[nm]] <- df
+  }
+}
+
+gp_enrichment_df <- bind_rows(gp_enrichment)
+gp_enrichment_df <- add_enrichment_stats(gp_enrichment_df)
+
+write.csv(
+  gp_enrichment_df,
+  file.path(tables_dir, paste0(params$analysis_name, "_gene_parts_enrichment.csv")),
+  row.names = FALSE
+)
+
+## plot gene parts enrichment
+pal <- workflow_colors(all_gp_parts)
+
+group_labels <- parse_group(
+  unique(gp_enrichment_df$group),
+  params$analysis_name,
+  params$comparison_mode
+)
+
+df_plot <- gp_enrichment_df %>%
+  left_join(group_labels, by = "group") %>%
+  filter(!is.na(enrichment))
+
+p <- ggplot(
+  df_plot,
+  aes(x = gene_part, y = enrichment, color = gene_part)
+) +
+  geom_pointrange(
+    aes(ymin = ci_low, ymax = ci_high),
+    size = 0.7, fatten = 3
+  ) +
+  geom_text(aes(label = sig, y = ci_high), vjust = -0.5, size = 3, color = "black") +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.20))) +
+  facet_grid(direction ~ comparison) +
+  scale_color_manual(values = pal) +
+  labs(
+    title = paste(params$analysis_name, "- Gene parts enrichment (tiles)"),
+    x     = "Gene part",
+    y     = "Fold enrichment over background (95% CI)"
+  ) +
+  theme(
+    axis.text.x     = element_text(angle = 45, hjust = 1),
+    legend.position = "none"
+  )
+
+ggsave(
+  file.path(figures_dir, paste0(params$analysis_name, "_gene_parts_enrichment.pdf")),
+  p, width = 8, height = 5
+)
+
+log_message("gene parts enrichment (tiles): .csv and plot saved", logfile)
+```
+
+
+
+# 6.2 enhancer annotation: fraction of DMRs intersect known enhancers
+Do DMRs link to distal regulatory elements?
+```{r}
+## ---- enhancer-summary ----
+
+# one DMR overlaps >=1 enhancer> true/false 
+
+log_message("summarize: enhancer overlap", logfile)
+
+enhancer_summary <- list()
+
+for (name in names(dmr_gr_list)) {
+  for (dir in names(dmr_gr_list[[name]])) {
+
+    nm <- paste(name, dir, sep = "_")
+
+    dmr_gr <- dmr_gr_list[[name]][[dir]]
+    n_dmr  <- length(dmr_gr)
+    if (n_dmr == 0) next
+
+    ov_df <- enhancer_overlap_results[[nm]]
+
+    df_sum <- data.frame(
+      dmr_index    = seq_len(n_dmr),
+      has_enhancer = rep(FALSE, n_dmr)
+    )
+
+    if (!is.null(ov_df)) {
+      df_sum$has_enhancer[
+        df_sum$dmr_index %in% ov_df$dmr_index
+      ] <- TRUE
+    }
+
+    df_sum$group <- nm
+    enhancer_summary[[nm]] <- df_sum
+
+    log_message(
+      sprintf(
+        "enhancer overlap: %s | %d / %d DMRs (%.1f%%)",
+        nm,
+        sum(df_sum$has_enhancer),
+        n_dmr,
+        100 * mean(df_sum$has_enhancer)
+      ),
+      logfile
+    )
+   }
+}
+
+# export
+
+enhancer_summary_df <- dplyr::bind_rows(enhancer_summary)
+
+write.csv(
+  enhancer_summary_df,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_enhancer_overlap_summary.csv")
+  ),
+  row.names = FALSE
+)
+
+```
+
+```{r}
+## ---- enhancer-summary-stats ----
+
+enhancer_stats <- enhancer_summary_df %>%
+  dplyr::group_by(group) %>%
+  dplyr::summarise(
+    n_dmr          = dplyr::n(),
+    n_with_enh     = sum(has_enhancer),
+    perc_with_enh  = 100 * mean(has_enhancer),
+    .groups = "drop"
+  )
+
+write.csv(
+  enhancer_stats,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_enhancer_overlap_stats.csv")
+  ),
+  row.names = FALSE
+)
+
+```
+
+```{r}
+log_message(".csv saved: enhancer overlap summary and stats", logfile)
+```
+
+```{r}
+## ---- plot-enhancer-overlap ----
+
+pal <- workflow_colors(enhancer_stats$group)
+
+p <- ggplot(
+  enhancer_stats,
+  aes(x = group, y = perc_with_enh, fill = group)
+) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = pal) +
+  labs(
+    title = paste(params$analysis_name, "- Enhancer overlap"),
+    x = "DMR group",
+    y = "% DMRs overlapping >= 1 enhancer"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "none"
+  )
+
+ggsave(
+  filename = file.path(
+    figures_dir,
+    paste0(params$analysis_name, "_enhancer_overlap_percentage.pdf")
+  ),
+  plot = p,
+  width = 6,
+  height = 4
+)
+
+```
+
+
+```{r}
+log_message("plot: enhancer overlap percentage-bar plot", logfile)
+```
+
+
+
+# 6.2b enhancer enrichment (tiles)
+```{r}
+# ---- enhancer enrichment (tiles) ----
+# Background: enhancer bp within tile universe
+# Observed: enhancer bp within tile DMRs
+# One enrichment ratio per DMR group (hyper/hypo)
+
+log_message("enhancer enrichment (tiles): start", logfile)
+
+## background: enhancer bp within tile universe
+enhancer_bg_gr <- subsetByOverlaps(enhancer_gr, tiles_bg_gr, ignore.strand = TRUE)
+enhancer_bg_bp <- sum(width(reduce(enhancer_bg_gr)))
+
+log_message(
+  sprintf(
+    "Enhancer background (within tile universe): %s bp",
+    format(enhancer_bg_bp, big.mark = ",")
+  ),
+  logfile
+)
+
+## observed: enhancer bp per tile DMR group
+enhancer_enrichment <- list()
+
+for (name in names(dmr_gr_list_tile)) {
+  for (dir in names(dmr_gr_list_tile[[name]])) {
+
+    nm <- paste(name, dir, sep = "_")
+
+    dmr_gr <- dmr_gr_list_tile[[name]][[dir]]
+    if (length(dmr_gr) == 0) next
+
+    ov_df <- enhancer_overlap_results[[nm]]
+    if (is.null(ov_df)) {
+      # no overlaps at all - observed is 0, still report
+      enhancer_enrichment[[nm]] <- data.frame(
+        feature      = "enhancer",
+        observed_bp  = 0,
+        n_dmr_overlap = 0L,          
+        n_dmr_total   = length(dmr_gr), 
+        total_dmr_bp = as.numeric(sum(width(dmr_gr))),
+        te_bp        = enhancer_bg_bp,
+        bg_bp        = bg_bp,
+        expected_bp  = as.numeric(sum(width(dmr_gr))) * enhancer_bg_bp / bg_bp,
+        enrichment   = 0,
+        group        = nm
+      )
+      next
+    }
+
+    total_dmr_bp <- as.numeric(sum(width(dmr_gr)))
+
+    observed_bp <- ov_df %>%
+      mutate(
+        overlap_start = pmax(start, enhancer_start),
+        overlap_end   = pmin(end,   enhancer_end)
+      ) %>%
+      filter(overlap_end >= overlap_start) %>%
+      summarise(
+        observed_bp = {
+          gr <- GRanges(
+            seqnames = seqnames,
+            ranges   = IRanges(overlap_start, overlap_end)
+          )
+          sum(width(reduce(gr)))
+        }
+      ) %>%
+      pull(observed_bp)
+
+    if (observed_bp > total_dmr_bp)
+      fatal("Enhancer observed_bp exceeds total_dmr_bp - double counting detected", logfile)
+
+    n_dmr_overlap <- n_distinct(ov_df$dmr_index)
+    enhancer_enrichment[[nm]] <- data.frame(
+      feature      = "enhancer",
+      observed_bp  = observed_bp,
+      total_dmr_bp = total_dmr_bp,
+      te_bp        = enhancer_bg_bp,   # named te_bp for add_enrichment_stats() compatibility
+      bg_bp        = bg_bp,
+      expected_bp  = total_dmr_bp * enhancer_bg_bp / bg_bp,
+      enrichment   = observed_bp / (total_dmr_bp * enhancer_bg_bp / bg_bp),
+      group        = nm
+    )
+  }
+}
+
+enhancer_enrichment_df <- bind_rows(enhancer_enrichment)
+enhancer_enrichment_df <- add_enrichment_stats(enhancer_enrichment_df)
+
+write.csv(
+  enhancer_enrichment_df,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_enhancer_enrichment.csv")
+  ),
+  row.names = FALSE
+)
+
+## plot enhancer enrichment
+group_labels <- parse_group(
+  unique(enhancer_enrichment_df$group),
+  params$analysis_name,
+  params$comparison_mode
+)
+
+df_plot <- enhancer_enrichment_df %>%
+  left_join(group_labels, by = "group") %>%
+  filter(!is.na(enrichment))
+
+p <- ggplot(
+  df_plot,
+  aes(x = feature, y = enrichment, color = direction)
+) +
+  geom_pointrange(
+    aes(ymin = ci_low, ymax = ci_high),
+    size = 0.7, fatten = 3
+  ) +
+  geom_text(aes(label = sig, y = ci_high), vjust = -0.5, size = 3, color = "black") +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.20))) +
+  facet_grid(direction ~ comparison) +
+  scale_color_manual(values = c(hyper = "#FC8D62FF", hypo = "#8DA0CBFF")) +
+  labs(
+    title = paste(params$analysis_name, "- Enhancer enrichment (tiles)"),
+    x     = NULL,
+    y     = "Fold enrichment over background (95% CI)"
+  ) +
+  theme(
+    axis.text.x     = element_blank(),
+    axis.ticks.x    = element_blank(),
+    legend.position = "none"
+  )
+
+ggsave(
+  file.path(figures_dir, paste0(params$analysis_name, "_enhancer_enrichment.pdf")),
+  p, width = 6, height = 5
+)
+
+log_message("enhancer enrichment (tiles): .csv and plot saved", logfile)
+```
+
+# 6.3 CpG context annotation: CpG context composition of DMRs
+Are DMRs enriched in specific CpG contexts (CpG islands, shores, shelves, open sea)?
+descriptive
+
+```{r}
+## ---- cpg-summary ----
+
+# assign each DMR to the highest-priority CpG context it overlaps
+
+log_message("summarize: cpg  overlap", logfile)
+cpg_priority <- c("island", "shore", "shelf", "open_sea")
+
+cpg_summary <- list()
+
+for (name in names(dmr_gr_list)) {
+  for (dir in names(dmr_gr_list[[name]])) {
+
+    nm <- paste(name, dir, sep = "_")
+
+    dmr_gr <- dmr_gr_list[[name]][[dir]]
+    n_dmr  <- length(dmr_gr)
+    if (n_dmr == 0) next
+
+    ov_df <- cpg_overlap_results[[nm]]
+
+    ## initialize all DMRs as open_sea
+    df_sum <- data.frame(
+      dmr_index  = seq_len(n_dmr),
+      CpG_class  = "open_sea",
+      group      = nm,
+      stringsAsFactors = FALSE
+    )
+
+    if (!is.null(ov_df)) {
+
+      ## reduce to one CpG class per DMR
+      cpg_by_dmr <- ov_df %>%
+        dplyr::select(dmr_index, CpG_class) %>%
+        dplyr::distinct() %>%
+        dplyr::group_by(dmr_index) %>%
+        dplyr::summarise(
+          CpG_class = cpg_priority[
+            which(cpg_priority %in% CpG_class)[1]
+          ],
+          .groups = "drop"
+        )
+
+      df_sum$CpG_class[
+        match(cpg_by_dmr$dmr_index, df_sum$dmr_index)
+      ] <- cpg_by_dmr$CpG_class
+    }
+
+    cpg_summary[[nm]] <- df_sum
+  }
+}
+
+
+## ---- cpg-summary-export ----
+
+cpg_summary_df <- dplyr::bind_rows(cpg_summary)
+
+write.csv(
+  cpg_summary_df,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_CpG_annotation_per_DMR.csv")
+  ),
+  row.names = FALSE
+)
+
+```
+
+
+```{r}
+## ---- cpg-stats ----
+
+cpg_stats <- cpg_summary_df %>%
+  dplyr::count(group, CpG_class, name = "n") %>%
+  dplyr::group_by(group) %>%
+  dplyr::mutate(
+    perc = 100 * n / sum(n)
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(
+    CpG_class = factor(CpG_class, levels = cpg_priority)
+  )
+
+write.csv(
+  cpg_stats,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_CpG_annotation_stats.csv")
+  ),
+  row.names = FALSE
+)
+
+```
+
+```{r}
+log_message(".csv saved: CpG overlap summary and stats", logfile)
+```
+
+```{r}
+## ---- plot-CpG-distribution ----
+
+pal <- workflow_colors(cpg_priority)
+
+p <- ggplot(
+  cpg_stats,
+  aes(x = group, y = perc, fill = CpG_class)
+) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = pal) +
+  labs(
+    title = paste(params$analysis_name, "- CpG context of DMRs"),
+    x = "DMR group",
+    y = "% of DMRs",
+    fill = "CpG context"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+ggsave(
+  filename = file.path(
+    figures_dir,
+    paste0(params$analysis_name, "_CpG_context_distribution.pdf")
+  ),
+  plot = p,
+  width = 6,
+  height = 4
+)
+
+```
+
+```{r}
+log_message("plot: CpG context distribution-stackbar", logfile)
+```
+
+
+# 6.3b CpG context enrichment (tiles)
+```{r}
+# ---- CpG context enrichment (tiles) ----
+# Background: bp per CpG class within tile universe
+# Observed: bp per CpG class within tile DMRs
+# Keeps all four classes including open_sea
+
+log_message("CpG context enrichment (tiles): start", logfile)
+
+## background: bp per CpG class within tile universe
+cpg_bg_gr <- subsetByOverlaps(cpg_gr, tiles_bg_gr, ignore.strand = TRUE)
+
+cpg_bg_bp <- cpg_bg_gr %>%
+  as.data.frame() %>%
+  split(.$class) %>%
+  lapply(function(df) {
+    gr <- GRanges(seqnames = df$seqnames, ranges = IRanges(df$start, df$end))
+    data.frame(
+      CpG_class = df$class[1],
+      te_bp     = sum(width(reduce(gr)))
+    )
+  }) %>%
+  bind_rows()
+
+log_message(
+  paste(
+    "CpG background bp per class:",
+    paste(cpg_bg_bp$CpG_class, format(cpg_bg_bp$te_bp, big.mark = ","), sep = "=", collapse = " | ")
+  ),
+  logfile
+)
+
+## observed: bp per CpG class within tile DMRs
+cpg_enrichment <- list()
+
+for (name in names(dmr_gr_list_tile)) {
+  for (dir in names(dmr_gr_list_tile[[name]])) {
+
+    nm <- paste(name, dir, sep = "_")
+
+    dmr_gr <- dmr_gr_list_tile[[name]][[dir]]
+    if (length(dmr_gr) == 0) next
+
+    total_dmr_bp <- as.numeric(sum(width(dmr_gr)))
+
+    ov_df <- cpg_overlap_results[[nm]]
+    
+    if (is.null(ov_df)) {
+    obs_bp <- data.frame(CpG_class = cpg_priority, observed_bp = 0, n_dmr_overlap = 0L)
+    } else {
+    obs_bp <- ov_df %>%
+        mutate(
+          overlap_start = pmax(start, CpG_start),
+          overlap_end   = pmin(end,   CpG_end)
+        ) %>%
+        filter(overlap_end >= overlap_start) %>%
+        group_by(CpG_class) %>%
+        summarise(
+          observed_bp = {
+            gr <- GRanges(
+              seqnames = seqnames,
+              ranges   = IRanges(overlap_start, overlap_end)
+            )
+            sum(width(reduce(gr)))
+          },
+          n_dmr_overlap = n_distinct(dmr_index),
+          .groups = "drop"
+        )
+
+      # fill in any missing classes with 0
+      obs_bp <- data.frame(CpG_class = cpg_priority) %>%
+        left_join(obs_bp, by = "CpG_class") %>%
+        mutate(observed_bp = coalesce(observed_bp, 0L),
+              n_dmr_overlap = coalesce(n_dmr_overlap, 0L) 
+              )
+    }
+       
+    if (any(obs_bp$observed_bp) > total_dmr_bp + 1)  # +1 for rounding tolerance
+      fatal("CpG observed_bp sum exceeds total_dmr_bp - double counting detected", logfile)
+
+    df <- obs_bp %>%
+      left_join(cpg_bg_bp, by = "CpG_class") %>%
+      mutate(
+        total_dmr_bp = total_dmr_bp,
+        n_dmr_total   = length(dmr_gr),
+        bg_bp        = bg_bp,
+        expected_bp  = total_dmr_bp * te_bp / bg_bp,
+        enrichment   = observed_bp / expected_bp,
+        group        = nm,
+        CpG_class    = factor(CpG_class, levels = cpg_priority)
+      )
+
+    cpg_enrichment[[nm]] <- df
+  }
+}
+
+cpg_enrichment_df <- bind_rows(cpg_enrichment)
+cpg_enrichment_df <- add_enrichment_stats(cpg_enrichment_df)
+
+write.csv(
+  cpg_enrichment_df,
+  file.path(tables_dir, paste0(params$analysis_name, "_CpG_context_enrichment.csv")),
+  row.names = FALSE
+)
+
+## plot CpG context enrichment
+pal <- workflow_colors(cpg_priority)
+
+group_labels <- parse_group(
+  unique(cpg_enrichment_df$group),
+  params$analysis_name,
+  params$comparison_mode
+)
+
+df_plot <- cpg_enrichment_df %>%
+  left_join(group_labels, by = "group") %>%
+  filter(!is.na(enrichment))
+
+p <- ggplot(
+  df_plot,
+  aes(x = CpG_class, y = enrichment, color = CpG_class)
+) +
+  geom_pointrange(
+    aes(ymin = ci_low, ymax = ci_high),
+    size = 0.7, fatten = 3
+  ) +
+  geom_text(aes(label = sig, y = ci_high), vjust = -0.5, size = 3, color = "black") +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.20))) +
+  facet_grid(direction ~ comparison) +
+  scale_color_manual(values = pal) +
+  labs(
+    title = paste(params$analysis_name, "- CpG context enrichment (tiles)"),
+    x     = "CpG context",
+    y     = "Fold enrichment over background (95% CI)"
+  ) +
+  theme(
+    axis.text.x     = element_text(angle = 45, hjust = 1),
+    legend.position = "none"
+  )
+
+ggsave(
+  file.path(figures_dir, paste0(params$analysis_name, "_CpG_context_enrichment.pdf")),
+  p, width = 8, height = 5
+)
+
+log_message("CpG context enrichment (tiles): .csv and plot saved", logfile)
+```
+
+# 6.4 TE enrichment: TE repclass, LTR family and LTR subfamily (tiles only)
+Are tile-based DMRs preferentially associated with major transposable element classes (LINE, SINE, LTR, DNA) relative to the tile-universe background?
+Within LTR elements, are specific endogenous retrovirus families (ERV1, ERVK, ERVL, ERVL-MaLR) preferentially associated with tile-based DMRs?
+
+
+```{r}
+log_message("TE repclass enrichment start: tiles only", logfile)
+
+## ---- TE class coverage within tile universe ----
+
+# normalize chrs for TE overlap (tiles_bg_gr seqlevels already chr-prefixed)
+common_chrs <- intersect(seqlevels(te_gr), seqlevels(tiles_bg_gr))
+tiles_bg_gr_te <- keepSeqlevels(tiles_bg_gr, common_chrs, pruning.mode = "coarse")
+
+# subset te background gr 
+te_bg_gr <- subsetByOverlaps(te_gr, tiles_bg_gr_te)
+
+
+# sum te backgroud bp
+te_bg_bp <- te_bg_gr %>%
+  as.data.frame() %>%
+  split(.$repClass) %>%
+  lapply(function(df) {
+    gr <- GRanges(
+      seqnames = df$seqnames,
+      ranges = IRanges(df$start, df$end)
+    )
+    merged_bp <- sum(width(reduce(gr)))
+
+    log_message(
+      sprintf(
+        "TE background (%s): %s bp",
+        df$repClass[1],
+        format(merged_bp, big.mark = ",")
+      ),
+      logfile
+    )
+    data.frame(
+      TE_repClass = df$repClass[1],
+      te_bp = sum(width(reduce(gr)))
+    )
+  }) %>%
+  bind_rows()
+
+####
+
+# sanity check
+sum(width(tiles_bg_gr))
+sum(width(te_gr))
+sum(width(te_bg_gr))
+#sum(width(ltr_bg_gr))
+```
+
+
+```{r}
+## ---- TE RepClass enrichment ----
+te_class_enrichment <- list()
+
+for (name in names(dmr_gr_list_tile)) {
+  for (dir in names(dmr_gr_list_tile[[name]])) {
+
+    nm <- paste(name, dir, sep = "_")
+
+    dmr_gr <- dmr_gr_list_tile[[name]][[dir]]
+    if (length(dmr_gr) == 0) next
+
+    ov_df <- te_overlap_results[[nm]]
+    if (is.null(ov_df)) next
+    
+    total_dmr_bp <- as.numeric(sum(width(dmr_gr)))
+    
+
+    ## observed bp
+    obs_bp <- ov_df %>%
+     mutate(
+     overlap_start = pmax(start, TE_start),
+     overlap_end   = pmin(end, TE_end)
+     ) %>%                     # Compute overlap coordinates
+     filter(overlap_end >= overlap_start) %>%
+      group_by(TE_repClass) %>%
+      summarise(
+       observed_bp = {
+       gr <- GRanges(
+        seqnames = seqnames,
+        ranges = IRanges(overlap_start, overlap_end)
+       )                        # build genomic range
+      sum(width(reduce(gr)))   # removes double counting
+     },
+     n_dmr_overlap = n_distinct(dmr_index), 
+     .groups = "drop"
+    )
+  
+    if (any(obs_bp$observed_bp > total_dmr_bp)) {
+    fatal("TE observed_bp exceeds total_dmr_bp, double counting detected", logfile)
+    }
+
+        
+    df <- obs_bp %>%
+      left_join(te_bg_bp, by = "TE_repClass") %>%
+      mutate(
+        total_dmr_bp = total_dmr_bp,   
+        n_dmr_total   = length(dmr_gr),
+        bg_bp        = bg_bp, 
+        expected_bp = total_dmr_bp * te_bp / bg_bp,
+        enrichment  = observed_bp / expected_bp,
+        group       = nm
+      )
+
+    te_class_enrichment[[nm]] <- df
+  }
+}
+
+te_class_enrichment_df <- bind_rows(te_class_enrichment)
+
+log_message(
+  paste("Columns in te_class_ebrichment_df:", paste(colnames(te_class_enrichment_df), collapse=", ")),
+  logfile
+)
+
+# add stats
+te_class_enrichment_df <- add_enrichment_stats(te_class_enrichment_df)
+write.csv(
+  te_class_enrichment_df,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_TE_repClass_enrichment.csv")
+  ),
+  row.names = FALSE
+)
+
+```
+
+```{r}
+# plot TE repClass enrichment
+te_classes <- c("LINE", "SINE", "LTR", "DNA")
+pal <- workflow_colors(te_classes)
+
+group_labels <- parse_group(
+  unique(te_class_enrichment_df$group),
+  params$analysis_name,
+  params$comparison_mode
+)
+
+df_plot <- te_class_enrichment_df %>%
+  left_join(group_labels, by = "group") %>%
+  filter(!is.na(enrichment))
+
+p <- ggplot(
+  df_plot,
+  aes(x = TE_repClass, y = enrichment, color = TE_repClass)
+) +
+  geom_pointrange(
+    aes(ymin = ci_low, ymax = ci_high),
+    size = 0.7, fatten = 3
+  ) +
+  geom_text(aes(label = sig, y = ci_high), vjust = -0.5, size = 3, color = "black") +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.20))) +
+  facet_grid(direction ~ comparison) +
+  scale_color_manual(values = pal) +
+  labs(
+    title = paste(params$analysis_name, "- TE class enrichment (tiles)"),
+    x     = "TE class",
+    y     = "Fold enrichment over background (95% CI)"
+  ) +
+  theme(legend.position = "none")
+
+ggsave(
+  file.path(figures_dir, paste0(params$analysis_name, "_TE_repClass_enrichment.pdf")),
+  p, width = 8, height = 5
+)
+
+log_message("TE repclass enrichment completed: .csv and plot saved", logfile)
+```
+
+
+```{r}
+## LTR fraction of total DMR bp
+min_frac <- 0.01
+
+ltr_frac <- te_class_enrichment_df %>%
+  filter(TE_repClass == "LTR") %>%
+  group_by(group) %>%   # ensure hyper/hypo handled separately
+  summarise(
+    frac = sum(observed_bp, na.rm = TRUE) / total_dmr_bp[1],
+    .groups = "drop"
+  ) %>%
+  pull(frac)
+
+# any > 1%, proceed
+  has_ltr <- any(!is.na(ltr_frac) & ltr_frac >= min_frac)
+  
+  if (!has_ltr) {
+    log_message("TE enrichment: tile_logistic DMRs show minimal LTR overlap; LTR family analysis not performed", logfile)
+  } else {
+    
+  log_message("LTR repfamily enrichment start", logfile)
+    
+## ---- LTR repfamily coverage within tile universe ----
+ltr_bg_gr <- subsetByOverlaps(ltr_gr, tiles_bg_gr, ignore.strand = TRUE)
+
+ltr_bg_bp <- ltr_bg_gr %>%
+    as.data.frame() %>%
+    split(.$repFamily) %>%
+    lapply(function(df) {
+      gr <- GRanges(
+        seqnames = df$seqnames,
+        ranges = IRanges(df$start, df$end)
+      )
+      merged_bp <- sum(width(reduce(gr)))
+  
+      log_message(
+        sprintf(
+          "LTR background (%s): %s bp",
+          df$repFamily[1],
+          format(merged_bp, big.mark = ",")
+        ),
+        logfile
+      )
+
+    data.frame(
+      TE_repFamily = df$repFamily[1],
+      te_bp = sum(width(reduce(gr)))
+    )
+  }) %>%
+  bind_rows()
+
+## ---- LTR Repfamily enrichment ----
+major_ltr_families <- c("ERV1", "ERVK", "ERVL", "ERVL-MaLR")
+ltr_family_enrichment <- list()
+
+for (name in names(dmr_gr_list_tile)) {
+  for (dir in names(dmr_gr_list_tile[[name]])) {
+
+    nm <- paste(name, dir, sep = "_")
+
+    dmr_gr <- dmr_gr_list_tile[[name]][[dir]]
+    if (length(dmr_gr) == 0) next
+
+    ov_df <- te_overlap_results[[nm]]
+    if (is.null(ov_df)) next
+
+    ov_ltr <- ov_df %>%
+     filter(
+      TE_repClass == "LTR",
+      TE_repFamily %in% major_ltr_families
+      )
+
+    if (nrow(ov_ltr) == 0) next
+    
+    total_dmr_bp <- as.numeric(sum(width(dmr_gr)))
+    
+    obs_bp <- ov_ltr %>%
+      mutate(
+       overlap_start = pmax(start, TE_start),
+       overlap_end   = pmin(end, TE_end)
+      ) %>%                     # Compute overlap coordinates
+      filter(overlap_end >= overlap_start) %>%
+       group_by(TE_repFamily) %>%
+       summarise(
+         observed_bp = {
+          gr <- GRanges(
+           seqnames = seqnames,
+           ranges = IRanges(overlap_start, overlap_end)
+          )	
+       sum(width(reduce(gr)))   # removes double counting
+       },
+      n_dmr_overlap = n_distinct(dmr_index),
+      .groups = "drop"
+     )
+ 
+   if (any(obs_bp$observed_bp > total_dmr_bp)) {
+   fatal("LTR observed_bp exceeds total_dmr_bp,  double counting detected", logfile)
+   } 
+    
+    df <- obs_bp %>%
+      left_join(ltr_bg_bp, by = "TE_repFamily") %>%
+      mutate(
+        total_dmr_bp = total_dmr_bp,
+        n_dmr_total   = length(dmr_gr),
+        bg_bp        = bg_bp,      
+        expected_bp = total_dmr_bp * te_bp / bg_bp,
+        enrichment  = observed_bp / expected_bp,
+        group       = nm
+      ) %>%
+      arrange(desc(enrichment)) %>%
+      slice_head(n = 10)
+
+    ltr_family_enrichment[[nm]] <- df
+  }
+}
+
+ltr_family_enrichment_df <- bind_rows(ltr_family_enrichment)
+
+log_message(
+  paste("Columns in ltr_family_enrichment_df:", paste(colnames(ltr_family_enrichment_df), collapse=", ")),
+  logfile
+)
+#add stats
+ltr_family_enrichment_df <- add_enrichment_stats(ltr_family_enrichment_df)
+
+write.csv(
+  ltr_family_enrichment_df,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_LTR_repFamily_enrichment.csv")
+  ),
+  row.names = FALSE
+)
+
+## plot LTR family enrichment
+ltr_family_enrichment_df_plot <- ltr_family_enrichment_df %>%
+  filter(
+    TE_repFamily %in% major_ltr_families,
+    !is.na(enrichment)
+  )
+
+pal <- workflow_colors(major_ltr_families)
+
+group_labels <- parse_group(
+  unique(ltr_family_enrichment_df_plot$group),
+  params$analysis_name,
+  params$comparison_mode
+)
+
+df_plot <- ltr_family_enrichment_df_plot %>%
+  left_join(group_labels, by = "group")
+
+p <- ggplot(
+  df_plot,
+  aes(x = reorder(TE_repFamily, enrichment), y = enrichment, color = TE_repFamily)
+) +
+  geom_pointrange(
+    aes(ymin = ci_low, ymax = ci_high),
+    size = 0.7, fatten = 3
+  ) +
+  geom_text(aes(label = sig, y = ci_high), hjust = -0.3, size = 3, color = "black") +
+  coord_flip() +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.20))) +
+  facet_grid(direction ~ comparison, scales = "free_y") +
+  scale_color_manual(values = pal) +
+  labs(
+    title = paste(params$analysis_name, "- LTR repFamily enrichment (tiles)"),
+    x     = "LTR family",
+    y     = "Fold enrichment over background (95% CI)"
+  ) +
+  theme(legend.position = "none")
+
+ggsave(
+  file.path(figures_dir, paste0(params$analysis_name, "_LTR_repFamily_enrichment.pdf")),
+  p, width = 8, height = 6
+)
+
+
+
+log_message("LTR repfamily enrichment completed: .csv and plot saved", logfile)
+
+}
+
+```
+
+
+```{r}
+#----LTR subfamily enrichment ------
+
+if (!has_ltr) {
+  log_message( "TE enrichment: tile_logistic DMRs show minimal LTR overlap; LTR subfamily analysis not performed", logfile)
+
+} else {
+log_message("LTR subfamily enrichment start", logfile)
+##---- build LTR subfamily using helper ----- 
+source(file.path(params$pipeline_dir, "helpers", "make_ltr_subfamily_features.R"))
+ltr_subfamily_gr <- make_ltr_subfamily_features(ltr_gr)
+
+# flatten GRange list
+ltr_subfamily_df <- lapply(names(ltr_subfamily_gr), function(nm) {
+  df <- as.data.frame(ltr_subfamily_gr[[nm]])
+  df$LTR_subfamily <- nm
+  df
+}) %>%
+  bind_rows() %>%
+  dplyr::select(seqnames, start, end, repName, LTR_subfamily)
+
+## ---- LTR subfamily coverage within tile universe ----
+ltr_subfam_bg_gr <- subsetByOverlaps(
+  makeGRangesFromDataFrame(ltr_subfamily_df, keep.extra.columns = TRUE),
+  tiles_bg_gr,
+  ignore.strand = TRUE
+)
+
+ltr_subfam_bg_bp <- ltr_subfam_bg_gr %>%
+  as.data.frame() %>%
+  split(.$LTR_subfamily) %>%
+  lapply(function(df) {
+    gr <- GRanges(
+      seqnames = df$seqnames,
+      ranges = IRanges(df$start, df$end)
+    )
+    merged_bp <- sum(width(reduce(gr)))
+
+    log_message(
+      sprintf(
+        "LTR subfamily background (%s): %s bp",
+        df$LTR_subfamily[1],
+        format(merged_bp, big.mark = ",")
+      ),
+      logfile
+    )
+    data.frame(
+      LTR_subfamily = df$LTR_subfamily[1],
+      te_bp = sum(width(reduce(gr)))
+    )
+  }) %>%
+  bind_rows()
+
+##----perform enrichment-----
+ltr_subfamily_enrichment <- list()
+
+for (name in names(dmr_gr_list_tile)) {
+  for (dir in names(dmr_gr_list_tile[[name]])) {
+
+    nm <- paste(name, dir, sep = "_")
+
+    dmr_gr <- dmr_gr_list_tile[[name]][[dir]]
+    if (length(dmr_gr) == 0) next
+
+    ov_df <- te_overlap_results[[nm]]
+    if (is.null(ov_df)) next
+
+    # keep only LTR
+    ov_ltr <- ov_df %>%
+      filter(TE_repClass == "LTR")
+
+    if (nrow(ov_ltr) == 0) next
+
+    # join using genomic coordinates (IMPORTANT FIX)
+    ov_ltr <- ov_ltr %>%
+      left_join(
+        ltr_subfamily_df,
+        by = c(
+          "TE_seqnames" = "seqnames",
+          "TE_start" = "start",
+          "TE_end" = "end",
+          "TE_repName" = "repName"
+        )
+      ) %>%
+      filter(!is.na(LTR_subfamily))
+
+    if (nrow(ov_ltr) == 0) next
+    total_dmr_bp <- as.numeric(sum(width(dmr_gr)))
+  
+
+   obs_bp <- ov_ltr %>%
+    mutate(
+     overlap_start = pmax(start, TE_start),
+     overlap_end   = pmin(end, TE_end)
+    ) %>%
+     filter(overlap_end >= overlap_start) %>%
+     group_by(LTR_subfamily) %>%
+     summarise(
+      observed_bp = {
+        gr <- GRanges(
+        seqnames = seqnames,   # DMR coordinates
+        ranges = IRanges(overlap_start, overlap_end)
+      )
+      sum(width(reduce(gr)))
+    },
+    n_dmr_overlap = n_distinct(dmr_index),
+    .groups = "drop"
+   )
+   
+   if (any(obs_bp$observed_bp > total_dmr_bp)) {
+   fatal("LTR subfamily observed_bp exceeds total_dmr_bp, double counting", logfile)
+   }
+
+   
+    # enrichment
+    df <- obs_bp %>%
+      left_join(ltr_subfam_bg_bp, by = "LTR_subfamily") %>%
+      mutate(
+        total_dmr_bp = total_dmr_bp,
+        n_dmr_total   = length(dmr_gr),
+        bg_bp        = bg_bp,
+        expected_bp = total_dmr_bp * te_bp / bg_bp,
+        enrichment  = observed_bp / expected_bp,
+        group       = nm
+      )
+
+    ltr_subfamily_enrichment[[nm]] <- df
+  }
+}
+
+ltr_subfamily_enrichment_df <- bind_rows(ltr_subfamily_enrichment)
+log_message(
+  paste("Columns in df:", paste(colnames(ltr_subfamily_enrichment_df), collapse=", ")),
+  logfile
+)
+
+#add stats
+ltr_subfamily_enrichment_df <- add_enrichment_stats(ltr_subfamily_enrichment_df)
+
+# save
+write.csv(
+  ltr_subfamily_enrichment_df,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_LTR_subfamily_enrichment.csv")
+  ),
+  row.names = FALSE
+)
+
+
+## plot LTR subfamily enrichment
+ltr_subfamily_enrichment_df_plot <- ltr_subfamily_enrichment_df %>%
+  filter(!is.na(enrichment))
+
+pal <- workflow_colors(unique(ltr_subfamily_enrichment_df_plot$LTR_subfamily))
+
+group_labels <- parse_group(
+  unique(ltr_subfamily_enrichment_df_plot$group),
+  params$analysis_name,
+  params$comparison_mode
+)
+
+df_plot <- ltr_subfamily_enrichment_df_plot %>%
+  left_join(group_labels, by = "group")
+
+p <- ggplot(
+  df_plot,
+  aes(x = reorder(LTR_subfamily, enrichment), y = enrichment, color = LTR_subfamily)
+) +
+  geom_pointrange(
+    aes(ymin = ci_low, ymax = ci_high),
+    size = 0.7, fatten = 3
+  ) +
+  geom_text(aes(label = sig, y = ci_high), hjust = -0.3, size = 3, color = "black") +
+  coord_flip() +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.20))) +
+  facet_grid(direction ~ comparison, scales = "free_y") +
+  scale_color_manual(values = pal) +
+  labs(
+    title = paste(params$analysis_name, "- LTR subfamily enrichment (tiles)"),
+    x     = "LTR subfamily",
+    y     = "Fold enrichment over background (95% CI)"
+  ) +
+  theme_bw() +
+  theme(legend.position = "none")
+
+ggsave(
+  file.path(figures_dir, paste0(params$analysis_name, "_LTR_subfamily_enrichment.pdf")),
+  p, width = 8, height = 6
+)
+
+log_message("LTR subfamily enrichment completed: .csv and plot saved", logfile)
+}
+```
+
+
+# Logging
+```{r logging, include=FALSE}
+# 1. Record session environment
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(logs_dir, "sessionInfo_workflow3.txt")
+)
+
+# 2. Record user parameters (immutable inputs)
+yaml::write_yaml(
+  as.list(params),
+  file.path(logs_dir, "workflow3_params.yaml")
+)
+
+# 3. Record workflow completion & outputs
+log_message("Workflow 3 completed successfully", logfile)
+
+output_paths <- list(
+  Tables  = tables_dir,
+  Figures = figures_dir,
+  DB      = db_dir,
+  RDS     = rds_workflow
+)
+
+for (nm in names(output_paths)) {
+  log_message(
+    paste(nm, "saved to:", output_paths[[nm]]),
+    logfile
+  )
+}
+
+# 4. Concise console feedback
+log_message("========== Workflow 3 completed successfully ========== ", logfile)
+message(" Workflow finished successfully")
+message(" Tables: ", tables_dir)
+
+```
+

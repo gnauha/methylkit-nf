@@ -1,0 +1,1079 @@
+---
+title: "Methylkit_workflow_2_differential_methylation_analysis"
+author: "Yan"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    
+    
+params:
+  workflow_name: "Methylkit_workflow_2_differential_methylation_analysis"
+  
+  #nextflow params
+  analysis_name: NULL
+  result_dir: NULL
+  pipeline_dir: NULL
+  input_dir: NULL
+  ref_dir: NULL
+  
+  #nf input
+  #wf1_rds_dir: NULL
+  workflow1_dir: NULL
+
+  #project 
+  cov_group: NULL
+  treatment: NULL
+  comparison_mode: NULL 
+  
+  #wf2 specific
+  covariate_cols: NULL
+---
+
+# 0. config
+
+```{r}
+if (params$comparison_mode == "multigroup") {
+
+  comparisons <- list(
+    WT_vs_matKO   = c("WT", "matKO"),
+    WT_vs_mzKO    = c("WT", "mzKO"),
+    matKO_vs_mzKO = c("matKO", "mzKO")
+  )
+
+} else {
+  comparisons <- NULL
+}
+
+```
+
+```{r}
+# load config for nf run
+source(file.path(params$pipeline_dir, "setup_nf.R"))
+
+# resolve wf1 output
+#rds_workflow1 <- params$wf1_rds_dir
+workflow1_dir <- params$workflow1_dir
+rds_workflow1 <- file.path(workflow1_dir, "rds")
+```
+
+
+```{r}
+#log setup
+logfile <- file.path(logs_dir, "workflow2.log")
+log_message("==========  Workflow2 started ========== ", logfile)
+
+#stop message function
+fatal <- function(msg, logfile) {
+  log_message(msg, logfile)
+  stop(msg, call. = FALSE)
+}
+```
+
+# 1. coverage policy setting
+```{r coverage policy}
+# ------------------------------------------------------------
+# Coverage-dependent analysis policy (Workflow 2)
+# ------------------------------------------------------------
+
+cov_policy <- list()
+
+if (params$cov_group == "1-3") {
+
+  # -------------------------
+  # Run control (low coverage)
+  # -------------------------
+  cov_policy$run_logistic_cpg  <- FALSE
+  cov_policy$run_fisher_cpg    <- TRUE
+  cov_policy$run_logistic_tile <- FALSE
+  cov_policy$run_fisher_tile   <- TRUE
+
+  # -------------------------
+  # Thresholds
+  # -------------------------
+  cov_policy$min_diff_cpg   <- 40 # 30-40
+  cov_policy$min_diff_tile  <- 25 # 20-25
+  cov_policy$qvalue_cpg     <- 0.05 
+  cov_policy$qvalue_tile    <- 0.01 
+
+
+} else if (params$cov_group == "3-5") {
+
+  # -------------------------
+  # Run control (moderate coverage)
+  # -------------------------
+  cov_policy$run_logistic_cpg  <- FALSE
+  cov_policy$run_fisher_cpg    <- TRUE
+  cov_policy$run_logistic_tile <- TRUE
+  cov_policy$run_fisher_tile   <- FALSE
+
+  # -------------------------
+  # Thresholds
+  # -------------------------
+  cov_policy$min_diff_cpg   <- 25    # 20-25
+  cov_policy$min_diff_tile  <- 20    # 15-20
+  cov_policy$qvalue_cpg     <- 0.01  # 0.05
+  cov_policy$qvalue_tile    <- 0.01
+
+
+} else if (params$cov_group == "5-10") {
+
+  # -------------------------
+  # Run control (high coverage)
+  # -------------------------
+  cov_policy$run_logistic_cpg  <- TRUE 
+  cov_policy$run_fisher_cpg    <- FALSE 
+  cov_policy$run_logistic_tile <- TRUE
+  cov_policy$run_fisher_tile   <- FALSE 
+
+  # -------------------------
+  # Thresholds
+  # -------------------------
+  cov_policy$min_diff_cpg   <- 20    # 20-25
+  cov_policy$min_diff_tile  <- 15    # 15-20
+  cov_policy$qvalue_cpg     <- 0.01
+  cov_policy$qvalue_tile    <- 0.01
+
+} else if (params$cov_group == ">10") {
+
+  # -------------------------
+  # Run control (very high coverage)
+  # -------------------------
+  cov_policy$run_logistic_cpg  <- TRUE
+  cov_policy$run_fisher_cpg    <- FALSE 
+  cov_policy$run_logistic_tile <- TRUE
+  cov_policy$run_fisher_tile   <- FALSE 
+
+  # -------------------------
+  # Thresholds (more stringent if needed)
+  # -------------------------
+  cov_policy$min_diff_cpg   <- 25    # stricter than 5-10
+  cov_policy$min_diff_tile  <- 20
+  cov_policy$qvalue_cpg     <- 0.01
+  cov_policy$qvalue_tile    <- 0.01
+  } else {
+  fatal("Invalid params$cov_group", logfile)
+  } 
+
+# Inspect resolved policy
+cov_policy
+```
+
+```{r}
+log_message("---- Coverage policy (resolved) ----", logfile)
+
+for (nm in names(cov_policy)) {
+  log_message(sprintf("%-20s : %s", nm, toString(cov_policy[[nm]])), logfile)
+}
+
+log_message("-----------------------------------", logfile)
+
+```
+
+# 2.set covariates 
+```{r}
+#load samplesheet 
+samplesheet <- read_csv(file.path(workflow1_dir, "tables", paste0("samplesheet_with_QC_summary_", params$analysis_name, ".csv")))
+
+#normalize covariates
+covariate_cols <- unlist(params$covariate_cols) 
+if (identical(covariate_cols, "[]")) covariate_cols <- character(0) # handle empty case
+
+covariates <- NULL
+if (length(covariate_cols) > 0) {
+  ## sanity check
+  missing_cols <- setdiff(params$covariate_cols, colnames(samplesheet))
+  if (length(missing_cols) > 0) {
+    fatal(
+      paste("Covariate columns missing in samplesheet:", paste(missing_cols, collapse = ", ")), logfile) 
+    }
+
+  covariates <- samplesheet[, params$covariate_cols, drop = FALSE]
+
+  ## convert to factors
+  covariates <- data.frame(lapply(covariates, factor), check.names = FALSE)
+
+  ## report
+  log_message(paste(
+    "Using covariates in logistic regression:",
+    paste(colnames(covariates), collapse = ", ")
+    ), logfile)
+  } else { log_message("No covariates used for differential methylation", logfile)}
+
+```
+
+
+```{r}
+log_message("load methylbaseDB from workflow1 ", logfile)
+```
+
+```{r}
+# helper to count cpgs ---
+count_cpgs <- function(obj) {
+  if (inherits(obj, "methylRawListDB")) {
+    return(sum(vapply(obj, function(x) x@num.records, numeric(1))))
+  }
+  if (inherits(obj, c("methylBaseDB", "methylRawDB"))) {
+    return(obj@num.records)
+  }
+  if (inherits(obj, c("methylBase", "methylRaw"))) {
+    return(nrow(obj))
+  }
+  stop(paste("Unsupported object type:", paste(class(obj), collapse = ", ")))
+}
+```
+
+# load .rds of processed methylbaseDB from workflow1 
+```{r}
+# ------------------------------------------------------------
+# Load CpG-level methylbaseDB
+# ------------------------------------------------------------
+
+cpg_rds <- file.path(
+  rds_workflow1,
+  paste0(params$analysis_name, "_SDfiltered.rds")
+)
+
+if (file.exists(cpg_rds)) {
+  log_message("Loading methylbaseDB for CpG", logfile)
+  meth_cpg <- readRDS(cpg_rds)
+
+log_message(
+  paste(
+    "CpG object rows:",
+    count_cpgs(meth_cpg)
+  ),
+  logfile
+)
+log_message(
+  paste("Class:", class(meth_cpg)),
+  logfile
+)
+
+} else {
+  fatal(
+  paste("CpG RDS not found:", cpg_rds),
+  logfile
+)
+}
+
+# ------------------------------------------------------------
+# Load tile-level methylbaseDB
+# ------------------------------------------------------------
+
+tile_rds <- file.path(
+  rds_workflow1,
+  paste0(params$analysis_name, "_tile_SDfiltered.rds")
+)
+
+if (file.exists(tile_rds)) {
+  log_message("Loading methylbaseDB for tile", logfile)
+  meth_tile <- readRDS(tile_rds)
+
+log_message(
+  paste(
+    "CpG object rows:",
+     count_cpgs(meth_tile)
+  ),
+  logfile
+)
+log_message(
+  paste("Class:", class(meth_tile)),
+  logfile
+)
+
+} else {
+  fatal(
+  paste("Tile RDS not found:", tile_rds),
+  logfile
+)
+}
+
+```
+
+```{r}
+log_message("methylbaseDB loaded ", logfile)
+```
+
+
+# Differential methylation 
+
+
+## helper plot volcano
+```{r}
+plot_volcano <- function(
+  meth_obj,
+  q_cutoff = 0.01,
+  min_diff = 25,
+  title = "Volcano Plot"
+) {
+
+  ## 1) Extract data FIRST 
+  df <- as.data.frame(getData(meth_obj))
+
+  ## 2) Now safe tidyverse 
+  df <- df %>%
+    dplyr::mutate(
+      logq = -log10(qvalue),
+      sig = dplyr::case_when(
+        qvalue < q_cutoff & meth.diff >= min_diff  ~ "Hyper",
+        qvalue < q_cutoff & meth.diff <= -min_diff ~ "Hypo",
+        TRUE ~ "NS"
+      ),
+    )
+  
+  n_hyper <- sum(df$sig == "Hyper")
+  n_hypo  <- sum(df$sig == "Hypo")
+  
+   volcano_cols <- setNames(
+     workflow_colors(c("Hyper", "Hypo", "NS")),
+     c("Hyper", "Hypo", "NS")
+   )
+  
+    ggplot(df, aes(x = meth.diff, y = logq, color = sig)) +
+    geom_point(alpha = 0.6, size = 1.2) +
+    geom_vline(xintercept = c(-min_diff, min_diff), linetype = 2) +
+    geom_hline(yintercept = -log10(q_cutoff), linetype = 2) +
+    
+    ## count annotations
+    annotate(
+      "text",
+      x = max(df$meth.diff, na.rm = TRUE),
+      y = max(df$logq, na.rm = TRUE),
+      label = paste0("Hyper: ", n_hyper),
+      hjust = 1.05,
+      vjust = 1.1,
+      size = 4
+    ) +
+    annotate(
+      "text",
+      x = min(df$meth.diff, na.rm = TRUE),
+      y = max(df$logq, na.rm = TRUE),
+      label = paste0("Hypo: ", n_hypo),
+      hjust = -0.05,
+      vjust = 1.1,
+      size = 4
+    ) +
+    
+    scale_color_manual(values = volcano_cols) +
+    labs(
+      title = title,
+      subtitle = paste0(
+      "q < ", q_cutoff,
+      " | meth_diff >= ", min_diff, "%"
+      ),
+      x = "Methylation Difference (%)",
+      y = "-log10(q-value)"
+    ) +
+    theme_bw(base_size = 14)
+}
+
+```
+
+## helpers_diffmeth.R
+
+```{r}
+run_diffmeth_block <- function(
+  meth_obj,
+  method,
+  level,
+  pooled = FALSE,
+  cov_policy,
+  params,
+  covariates = NULL, 
+  tables_dir,
+  figures_dir,
+  rds_dir
+) {
+
+  stopifnot(method %in% c("logistic", "fisher"))
+  stopifnot(level  %in% c("cpg", "tile"))
+
+  tag <- paste(c(level, method), collapse = "_")
+
+
+  ## ------------------
+  ## Pooling (Fisher only)
+  ## ------------------
+  if (pooled) {
+
+    trt_levels <- unique(meth_obj@treatment)
+    log_message(paste("Pooling enabled. Treatment levels:", paste(trt_levels, collapse = ", ")), logfile)
+
+    stopifnot(length(trt_levels) >= 2)
+    
+    treat_order <- unique(meth_obj@treatment)
+    pool_ids    <- ifelse(treat_order == 0, "WT", params$treatment)
+    log_message(paste("Pool label assignment:", paste(paste(treat_order, pool_ids, sep="="), collapse=", ")), logfile)
+    meth_obj    <- pool(meth_obj, sample.ids = pool_ids)
+
+    if (inherits(meth_obj, "methylBase")) {
+     invisible(ncol(S3Part(meth_obj, strictS3=TRUE)))  # force S3 materialization before calculateDiffMeth
+    }
+    
+    log_message(paste("After pooling, treatment levels:", paste(unique(meth_obj@treatment), collapse = ", ")), logfile)
+    
+    stopifnot(length(unique(meth_obj@treatment)) == 2)
+  }
+
+  ## ------------------
+  ## Output dirs
+  ## ------------------
+  table_dir <- file.path(tables_dir, paste0("dm_", tag))
+  dir.create(table_dir, showWarnings = FALSE, recursive = TRUE)
+
+  ## ------------------
+  ## Thresholds
+  ## ------------------
+  min_diff <- cov_policy[[paste0("min_diff_", level)]]
+  q_cutoff <- cov_policy[[paste0("qvalue_",  level)]]
+
+  ## ------------------
+  ## Differential methylation 
+  ## ------------------
+  #diff <- calculateDiffMeth(
+  #meth_obj,
+  #mc.cores = 8, 
+  #covariates = covariates,
+  #slim = (method != "fisher"),
+  #overdispersion = if (method == "logistic") "MN" else NULL
+  #)
+
+ if (method == "fisher") {
+
+  log_message("Fisher: calculateDiffMeth with slim=TRUE", logfile)
+  
+  diff <- tryCatch(
+
+    calculateDiffMeth(
+      meth_obj,
+      mc.cores = 8,
+      slim = TRUE
+    ),
+
+    error = function(e) {
+
+      log_message(
+        paste("Fisher: slim=TRUE failed, retrying with slim=FALSE:", e$message),
+        logfile
+      )
+
+      calculateDiffMeth(
+        meth_obj,
+        mc.cores = 8,
+        slim = FALSE
+      )
+    }
+  )
+
+} else {
+
+ log_message("Logistic: calculateDiffMeth with slim=TRUE", logfile)
+
+  diff <- tryCatch(
+
+    calculateDiffMeth(
+      meth_obj,
+      mc.cores = 8,
+      covariates = covariates,
+      slim = TRUE,
+      overdispersion = "MN"
+    ),
+
+    error = function(e) {
+
+      log_message(
+        paste("Logistic: slim=TRUE failed, retrying with slim=FALSE:", e$message),
+        logfile
+      )
+
+      calculateDiffMeth(
+        meth_obj,
+        mc.cores = 8,
+        covariates = covariates,
+        slim = FALSE,
+        overdispersion = "MN"
+      )
+    }
+  )
+}
+
+  ## free large input early
+  rm(meth_obj); gc()
+
+  ## ------------------
+  ## Save diff RDS (keep for plots)
+  ## ------------------
+  saveRDS(diff, file.path(rds_dir, paste0(params$analysis_name, "_", tag, "_diff.rds")))
+
+  ## ------------------
+  ## Helper functions 
+  ## ------------------
+  normalize_chr <- function(df) {
+    if (nrow(df) == 0) return(df)
+    df$chr <- paste0("chr", sub("^chr", "", df$chr))
+    df
+  }
+
+  keep_chr <- function(df) {
+   pattern <- if (grepl("MII", params$analysis_name)) {
+    "^chr([0-9]+|X)$"   # MII: autosomes + X
+  } else {
+    "^chr([0-9]+)$"     # all others: autosomes only
+  }
+  
+  df[grepl(pattern, df$chr), , drop = FALSE]
+  }
+  
+  bed_cols <- c("chr", "start", "end")
+
+  ## ------------------
+  ## PROCESS: HYPER
+  ## ------------------
+  hyper <- getMethylDiff(diff, min_diff, q_cutoff, type = "hyper")
+  
+  log_message(
+  paste(level, method, "hyper rows:", nrow(getData(hyper))),
+  logfile
+  ) 
+
+  saveRDS(hyper, file.path(rds_dir, paste0(params$analysis_name, "_", tag, "_hyper.rds")))
+
+  df_hyper <- as.data.frame(getData(hyper))
+
+  df_hyper$chr <- as.character(df_hyper$chr)
+
+  n_before <- nrow(df_hyper)
+
+  df_hyper <- normalize_chr(df_hyper)
+  df_hyper <- keep_chr(df_hyper)
+
+  log_message(paste("BED chr cleanup - hyper: removed", n_before - nrow(df_hyper), "rows, retained", nrow(df_hyper)), logfile)
+
+  stopifnot(all(bed_cols %in% colnames(df_hyper)))
+
+  write.table(
+    df_hyper[, bed_cols],
+    file.path(table_dir, paste0(params$analysis_name, "_", tag, "_hyper.bed")),
+    sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE
+  )
+
+  rm(hyper, df_hyper); gc()
+
+  ## ------------------
+  ## PROCESS: HYPO
+  ## ------------------
+  hypo <- getMethylDiff(diff, min_diff, q_cutoff, type = "hypo")
+  
+  log_message(
+  paste(level, method, "hypo rows:", nrow(getData(hypo))),
+  logfile
+  )
+
+  saveRDS(hypo, file.path(rds_dir, paste0(params$analysis_name, "_", tag, "_hypo.rds")))
+
+  df_hypo <- as.data.frame(getData(hypo))
+
+  df_hypo$chr <- as.character(df_hypo$chr)
+
+  n_before <- nrow(df_hypo)
+  df_hypo <- normalize_chr(df_hypo)
+  df_hypo <- keep_chr(df_hypo)
+  log_message(paste("BED chr cleanup - hypo: removed", n_before - nrow(df_hypo), "rows, retained", nrow(df_hypo)), logfile)
+
+  write.table(
+    df_hypo[, bed_cols],
+    file.path(table_dir, paste0(params$analysis_name, "_", tag, "_hypo.bed")),
+    sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE
+  )
+
+
+  ## ------------------
+  ## PROCESS: DM (all)
+  ## ------------------
+  dm <- getMethylDiff(diff, min_diff, q_cutoff)
+  
+  log_message(
+  paste(level, method, "dm rows:", nrow(getData(dm))),
+  logfile
+  ) 
+
+  saveRDS(dm, file.path(rds_dir, paste0(params$analysis_name, "_", tag, "_dm.rds")))
+
+  df_dm <- as.data.frame(getData(dm))
+
+  df_dm$chr <- as.character(df_dm$chr)
+
+  n_before <- nrow(df_dm)
+
+  df_dm <- normalize_chr(df_dm)
+  df_dm <- keep_chr(df_dm)
+  log_message(paste("BED chr cleanup - dm: removed", n_before - nrow(df_dm), "rows, retained", nrow(df_dm)), logfile)
+
+  write.table(
+    df_dm[, bed_cols],
+    file.path(table_dir, paste0(params$analysis_name, "_", tag, "_dm.bed")),
+    sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE
+  )
+
+
+  log_message("Differential methylation: BED files saved", logfile)
+
+  ## ------------------
+  ## PLOTS
+  ## ------------------
+
+  if (tag == "cpg_fisher") {
+
+  log_message(
+  "Skipping CpG Fisher plots due to large differential object size",
+  logfile
+  )
+  } else {
+
+  # hist diff
+  pdf(file.path(figures_dir,
+      paste0("Diff_", tag, "_hist_", params$analysis_name, ".pdf")),
+      width = 7, height = 6)
+
+  hist(
+    getData(diff)$meth.diff,
+    breaks = 100,
+    main = paste("Delta Methylation Distribution (", tag, ")", sep = ""),
+    xlab = "Diff Meth (%)"
+  )
+
+  dev.off()
+
+  # hist dm
+  pdf(file.path(figures_dir,
+      paste0("Dm_", tag, "_hist_", params$analysis_name, ".pdf")),
+      width = 7, height = 6)
+
+  hist(
+    getData(dm)$meth.diff,
+    breaks = 100,
+    main = paste("Delta Methylation Distribution (", tag, ")", sep = ""),
+    xlab = "Diff Meth (%)"
+  )
+
+  dev.off()
+
+  if (method == "logistic" || (method == "fisher" && level == "tile")) {
+    pdf(file.path(figures_dir, paste0("DM_", tag, "_perChr_", params$analysis_name, ".pdf")), width = 7, height = 6)
+    diffMethPerChr(
+      diff,
+      plot = TRUE,
+      qvalue.cutoff = q_cutoff,
+      meth.cutoff   = min_diff,
+      keep.empty.chrom = TRUE
+    )
+    dev.off()
+    log_message(paste("perChr plot saved for", tag), logfile)
+  } else {
+    log_message(paste("Skipping perChr plot for", tag, "(CpG Fisher - large object)"), logfile)
+  }
+
+  p_volcano <- plot_volcano(
+    diff,
+    q_cutoff = q_cutoff,
+    min_diff = min_diff,
+    title = paste("Differential methylation (", tag, ")", sep = "")
+  )
+
+  ggsave(
+    file.path(figures_dir,
+      paste0("DM_", tag, "_volcano_", params$analysis_name, ".png")),
+    p_volcano,
+    dpi = 300
+  )
+  ggsave(
+  file.path(
+    figures_dir,
+    paste0("DM_", tag, "_volcano_", params$analysis_name, ".pdf")
+  ),
+  p_volcano,
+  width = 7,
+  height = 6
+  )
+
+  rm(diff); gc()
+
+  log_message("Differential methylation: plots saved", logfile)
+
+  invisible(NULL)
+}
+}
+```
+
+## apply 
+
+```{r}
+if (isTRUE(cov_policy$run_logistic_cpg)) {
+  
+  log_message("Differential methylation start: cpg_logistic", logfile)
+  
+  if (params$comparison_mode == "multigroup") {
+    for (comp_name in names(comparisons)) {
+      log_message(paste("Running comparison:", comp_name), logfile)
+      groups <- comparisons[[comp_name]]
+  
+    ## ------------------
+    ## Subset samples
+    ## ------------------
+    sel <- samplesheet$genotype %in% groups
+    
+    covariates_sub <- if (!is.null(covariates)) covariates[sel, , drop = FALSE] else NULL
+
+    meth_sub <- reorganize(
+      meth_cpg,
+      sample.ids = samplesheet$sample[sel],
+      treatment  = as.numeric(samplesheet$genotype[sel] == groups[2])
+    )
+  
+    ## ------------------
+    ## Re-label for helper (WT / KO)
+    ## ------------------
+    new_ids <- ifelse(
+      samplesheet$genotype[sel] == groups[1],
+      "WT",
+      "KO"
+    )
+  
+    meth_sub@sample.ids <- new_ids
+  
+    ## ------------------
+    ## Set helper-compatible param
+    ## ------------------
+    params_comp <- params
+    params_comp$treatment <- "KO"
+  
+    ## ------------------
+    ## Update analysis name (IMPORTANT)
+    ## ------------------
+    params_comp$analysis_name <- paste0(params$analysis_name, "_", comp_name)
+  
+    ## ------------------
+    ## Run your existing helper 
+    ## ------------------
+    run_diffmeth_block(
+      meth_obj   = meth_sub,
+      method     = "logistic",
+      level      = "cpg",
+      pooled     = FALSE,
+      cov_policy = cov_policy,
+      params     = params_comp,
+      covariates = covariates_sub,
+      tables_dir = tables_dir,
+      figures_dir= figures_dir,
+      rds_dir    = rds_workflow
+    )
+    }
+    log_message("Differential methylation completed: cpg_logistic (multigroup)", logfile)
+    } else {
+  
+  # Pairwise mode 
+  run_diffmeth_block(
+    meth_obj   = meth_cpg,
+    method     = "logistic",
+    level      = "cpg",
+    pooled     = FALSE,
+    cov_policy = cov_policy,
+    params     = params,
+    covariates = covariates,
+    tables_dir = tables_dir,
+    figures_dir= figures_dir,
+    rds_dir    = rds_workflow
+  )
+  log_message("Differential methylation completed: cpg_logistic", logfile)
+    }
+  }
+
+```
+
+
+
+```{r}
+if (isTRUE(cov_policy$run_fisher_cpg)) {
+  log_message("Differential methylation start: cpg_fisher", logfile)
+  
+  if (params$comparison_mode == "multigroup") {
+    for (comp_name in names(comparisons)) {
+    log_message(paste("Running comparison:", comp_name), logfile)
+    groups <- comparisons[[comp_name]]
+
+    ## ------------------
+    ## Subset samples
+    ## ------------------
+    sel <- samplesheet$genotype %in% groups
+    
+    covariates_sub <- if (!is.null(covariates)) covariates[sel, , drop = FALSE] else NULL
+
+    meth_sub <- reorganize(
+      meth_cpg,
+      sample.ids = samplesheet$sample[sel],
+      treatment  = as.numeric(samplesheet$genotype[sel] == groups[2])
+    )
+  
+    ## ------------------
+    ## Re-label for helper (WT / KO)
+    ## ------------------
+    new_ids <- ifelse(
+      samplesheet$genotype[sel] == groups[1],
+      "WT",
+      "KO"
+    )
+  
+    meth_sub@sample.ids <- new_ids
+  
+    ## ------------------
+    ## Set helper-compatible param
+    ## ------------------
+    params_comp <- params
+    params_comp$treatment <- "KO"
+  
+  
+    ## ------------------
+    ## Update analysis name (IMPORTANT)
+    ## ------------------
+    params_comp$analysis_name <- paste0(params$analysis_name, "_", comp_name)
+  
+    ## ------------------
+    ## Run your existing helper
+    ## ------------------
+    run_diffmeth_block(
+      meth_obj   = meth_sub,
+      method     = "fisher",
+      level      = "cpg",
+      pooled     = TRUE,
+      cov_policy = cov_policy,
+      params     = params_comp,
+      covariates = covariates_sub, 
+      tables_dir = tables_dir,
+      figures_dir= figures_dir,
+      rds_dir    = rds_workflow
+    )
+    }
+    log_message("Differential methylation completed: cpg_fisher (multigroup)", logfile)
+    } else {
+  
+  # Pairwise mode 
+  run_diffmeth_block(
+    meth_obj   = meth_cpg,
+    method     = "fisher",
+    level      = "cpg",
+    pooled     = TRUE,
+    cov_policy = cov_policy,
+    params     = params,
+    covariates = covariates,
+    tables_dir = tables_dir,
+    figures_dir= figures_dir,
+    rds_dir    = rds_workflow
+  )
+  log_message("Differential methylation completed: cpg_fisher", logfile)
+    }
+  }
+
+```
+
+
+```{r}
+if (isTRUE(cov_policy$run_logistic_tile)) {
+  log_message("Differential methylation start: tile_logistic", logfile)
+  
+    if (params$comparison_mode == "multigroup") {
+    for (comp_name in names(comparisons)) {
+      log_message(paste("Running comparison:", comp_name), logfile)
+      groups <- comparisons[[comp_name]]
+
+    ## ------------------
+    ## Subset samples
+    ## ------------------
+    sel <- samplesheet$genotype %in% groups
+    
+    covariates_sub <- if (!is.null(covariates)) covariates[sel, , drop = FALSE] else NULL
+  
+    meth_sub <- reorganize(
+      meth_tile,
+      sample.ids = samplesheet$sample[sel],
+      treatment  = as.numeric(samplesheet$genotype[sel] == groups[2])
+    )
+  
+    ## ------------------
+    ## Re-label for helper (WT / KO)
+    ## ------------------
+    new_ids <- ifelse(
+      samplesheet$genotype[sel] == groups[1],
+      "WT",
+      "KO"
+    )
+  
+    meth_sub@sample.ids <- new_ids
+  
+    ## ------------------
+    ## Set helper-compatible param
+    ## ------------------
+    params_comp <- params
+    params_comp$treatment <- "KO"
+  
+    ## ------------------
+    ## Update analysis name (IMPORTANT)
+    ## ------------------
+    params_comp$analysis_name <- paste0(params$analysis_name, "_", comp_name)
+  
+    ## ------------------
+    ## Run your existing helper (UNCHANGED)
+    ## ------------------
+    run_diffmeth_block(
+      meth_obj   = meth_sub,
+      method     = "logistic",
+      level      = "tile",
+      pooled     = FALSE,
+      cov_policy = cov_policy,
+      params     = params_comp,
+      covariates = covariates_sub, 
+      tables_dir = tables_dir,
+      figures_dir= figures_dir,
+      rds_dir    = rds_workflow
+    )
+    }
+    log_message("Differential methylation completed: tile_logistic (multigroup)", logfile)
+    } else {
+    # Pairwise mode
+    run_diffmeth_block(
+    meth_obj   = meth_tile,
+    method     = "logistic",
+    level      = "tile",
+    pooled     = FALSE,
+    cov_policy = cov_policy,
+    params     = params,
+    covariates = covariates,
+    tables_dir = tables_dir,
+    figures_dir= figures_dir,
+    rds_dir    = rds_workflow
+  )
+  log_message("Differential methylation completed: tile_logistic", logfile)
+    }
+  }
+
+```
+
+
+```{r}
+if (isTRUE(cov_policy$run_fisher_tile)) {
+  log_message("Differential methylation start: tile_fisher", logfile)
+  if (params$comparison_mode == "multigroup") {
+    for (comp_name in names(comparisons)) {
+      log_message(paste("Running comparison:", comp_name), logfile)
+      groups <- comparisons[[comp_name]]
+
+    ## ------------------
+    ## Subset samples
+    ## ------------------
+    sel <- samplesheet$genotype %in% groups
+    
+    covariates_sub <- if (!is.null(covariates)) covariates[sel, , drop = FALSE] else NULL
+  
+    meth_sub <- reorganize(
+      meth_tile,
+      sample.ids = samplesheet$sample[sel],
+      treatment  = as.numeric(samplesheet$genotype[sel] == groups[2])
+    )
+  
+    ## ------------------
+    ## Re-label for helper (WT / KO)
+    ## ------------------
+    new_ids <- ifelse(
+      samplesheet$genotype[sel] == groups[1],
+      "WT",
+      "KO"
+    )
+  
+    meth_sub@sample.ids <- new_ids
+  
+    ## ------------------
+    ## Set helper-compatible param
+    ## ------------------
+    params_comp <- params
+    params_comp$treatment <- "KO"
+  
+    ## ------------------
+    ## Update analysis name (IMPORTANT)
+    ## ------------------
+    params_comp$analysis_name <- paste0(params$analysis_name, "_", comp_name)
+  
+    ## ------------------
+    ## Run your existing helper (UNCHANGED)
+    ## ------------------
+    run_diffmeth_block(
+      meth_obj   = meth_sub,
+      method     = "fisher",
+      level      = "tile",
+      pooled     = TRUE,
+      cov_policy = cov_policy,
+      params     = params_comp,
+      covariates = covariates_sub, 
+      tables_dir = tables_dir,
+      figures_dir= figures_dir,
+      rds_dir    = rds_workflow
+    )
+    }
+    log_message("Differential methylation completed: tile_fisher (multigroup)", logfile)
+    } else {
+    # Pairwise mode
+    run_diffmeth_block(
+    meth_obj   = meth_tile,
+    method     = "fisher",
+    level      = "tile",
+    pooled     = TRUE,
+    cov_policy = cov_policy,
+    params     = params,
+    covariates = covariates,
+    tables_dir = tables_dir,
+    figures_dir= figures_dir,
+    rds_dir    = rds_workflow
+  )
+  log_message("Differential methylation completed: tile_fisher", logfile)
+    }
+ }
+
+```
+
+# Logging
+```{r logging, include=FALSE}
+# 1. Record session environment
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(logs_dir, "sessionInfo_workflow2.txt")
+)
+
+# 2. Record user parameters (immutable inputs)
+yaml::write_yaml(
+  as.list(params),
+  file.path(logs_dir, "workflow2_params.yaml")
+)
+
+# 3. Record workflow completion & outputs
+log_message("Workflow 2 completed successfully", logfile)
+
+output_paths <- list(
+  Tables  = tables_dir,
+  Figures = figures_dir,
+  DB      = db_dir,
+  RDS     = rds_workflow
+)
+
+for (nm in names(output_paths)) {
+  log_message(
+    paste(nm, "saved to:", output_paths[[nm]]),
+    logfile
+  )
+}
+
+# 4. Concise console feedback
+log_message("========== Workflow 2 completed successfully ========== ", logfile)
+message("Workflow finished successfully.")
+message("Tables: ", tables_dir)
+
+```

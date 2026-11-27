@@ -1,0 +1,23 @@
+# Conda environment for methylkit-nf (not yet tested end-to-end)
+name: methylkit-nf
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - r-base=4.4
+  - pandoc
+  - r-rmarkdown
+  - r-knitr
+  - r-tidyverse
+  - r-matrixstats
+  - r-rcolorbrewer
+  - r-yaml
+  - r-ggrepel
+  - bioconductor-methylkit
+  - bioconductor-genomicranges
+  - bioconductor-genomicfeatures
+  - bioconductor-rtracklayer
+  - bioconductor-genomation
+  - bioconductor-genomeinfodb
+  - bioconductor-annotationdbi
+  - htslib

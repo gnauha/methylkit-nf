@@ -1,0 +1,2089 @@
+---
+title: "Methylkit_workflow_4_methylation_domain_segmentation"
+author: "Yan"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    
+params:
+  workflow_name: "Methylkit_workflow_4_methylation_domain_segmentation"
+  
+  #nextflow params
+  analysis_name: NULL
+  result_dir: NULL
+  pipeline_dir: NULL
+  input_dir: NULL
+  ref_dir: NULL
+  
+  #nf input
+  workflow1_dir: NULL
+  wf3_report: NULL
+  workflow2_dir: NULL
+  
+
+  #project
+  cov_group: NULL
+  treatment: NULL
+  comparison_mode: NULL   
+  
+  #wf4 specific
+  G_final_WT: NULL
+  G_final_KO: NULL
+  G_final_DIFF: NULL
+  min_recip: NULL
+  wf4_comparison: NULL
+ 
+---
+
+# config
+```{r}
+#load config for nextflow run
+source(file.path(params$pipeline_dir, "setup_nf.R"))
+
+#resolve wf1 output path
+workflow1_dir <- params$workflow1_dir
+rds_workflow1 <- file.path(workflow1_dir, "rds")
+
+#locate wf2 output path
+
+workflow2_dir <- params$workflow2_dir
+rds_workflow2 <- file.path(workflow2_dir, "rds")
+#load configs for interative run
+ #source("setup_interative.R") # modify result_dir accordingly inside script
+
+
+#log setup
+logfile <- file.path(logs_dir, "workflow4.log")
+log_message("========== Workflow4 started ==========", logfile)
+
+#stop message function
+fatal <- function(msg, logfile) {
+  log_message(msg, logfile)
+  stop(msg, call. = FALSE)
+}
+
+# resolve comparison suffix for RDS loading
+comp_suffix <- if (!is.null(params$comparison_mode) &&
+                    params$comparison_mode == "multigroup") {
+  paste0("_", params$wf4_comparison)   # e.g. "_WT_vs_matKO"
+} else {
+  ""
+}
+
+log_message(paste("WF4 comparison suffix:", comp_suffix), logfile)
+
+```
+
+# coverage policy setting
+```{r coverage policy}
+# ------------------------------------------------------------
+# Coverage-dependent selection policy (Workflow 4)
+# ------------------------------------------------------------
+
+cov_policy <- list()
+
+if (params$cov_group == "1-3") {
+
+  cov_policy$tags <- c(
+    "cpg_fisher"
+  )
+
+} else if (params$cov_group == "3-5") {
+
+  cov_policy$tags <- c(
+    "cpg_fisher" 
+  )
+
+} else if (params$cov_group == "5-10") {
+
+  cov_policy$tags <- c(
+    "cpg_logistic"
+  )
+  
+} else if (params$cov_group == ">10") {
+
+  cov_policy$tags <- c(
+    "cpg_logistic"
+  )
+
+} else {
+  stop("Invalid cov_group: ", params$cov_group)
+}
+
+cov_policy
+
+
+
+log_message("---- Coverage policy (resolved) ----", logfile)
+
+for (nm in names(cov_policy)) {log_message(sprintf("%s : %s", nm, toString(cov_policy[[nm]])), logfile)}
+
+log_message("-----------------------------------", logfile)
+
+```
+
+# PART1: data preparation 
+```{r}
+log_message("Part1: data preparation start (segmentation; seg transition; seg annotation)", logfile)
+```
+
+
+## 1.segmentation: wt/ko/diff
+A diagnostic run will performed first with G set as 1:4 to test multiple segmentation models with different numbers of hidden methylation states (1/2/3/4);
+Based on the diagnostic panels, we select the best-supported one and do the final run: 
+1. BIC shape: flattened E (expected, fit) while V (penalty, variance) keeps rising, more components is not buying any real structure anymore
+2. Methylation per group: if extra component gives overlaps > over-splitting
+3. Number of segments per group: if extra component has far fewer segments > maybe a fragment of an existing group
+4. Density plot: how many clear modes/peaks could be seen, roughly correspond the components. 
+
+
+```{r}
+##----load CpG methylBaseDB from Workflow 1----
+meth <- readRDS(file.path(rds_workflow1, paste0(params$analysis_name, "_SDfiltered.rds")))
+
+#check
+log_message(paste("meth class:", class(meth)), logfile)
+log_message(paste("meth sample.ids:", paste(meth@sample.ids, collapse=", ")), logfile)
+
+# multigroup guard: subset to target comparison before pooling
+if (!is.null(params$comparison_mode) && params$comparison_mode == "multigroup") {
+
+  samplesheet <- read_csv(
+  file.path(workflow1_dir, "tables",
+            list.files(file.path(workflow1_dir, "tables"), 
+                       pattern = "samplesheet_checked.*\\.csv")[1]),
+   show_col_types = FALSE
+  )
+
+  groups    <- strsplit(params$wf4_comparison, "_vs_")[[1]]  # c("WT", "matKO")
+  wt_label  <- groups[1]
+  ko_label  <- groups[2]
+
+  sel_ids <- samplesheet$sample[samplesheet$genotype %in% groups]
+  trt_vec <- as.numeric(samplesheet$genotype[samplesheet$sample %in% sel_ids] == ko_label)
+
+  meth <- reorganize(
+    meth,
+    sample.ids = sel_ids,
+    treatment  = trt_vec
+  )
+  log_message(paste("WF4: subsetted meth to", wt_label, "vs", ko_label), logfile)
+
+} else {
+  ko_label <- params$treatment
+}
+
+# pool
+meth_pooled <- pool(meth,sample.ids = c("WT", ko_label))
+log_message(paste("meth_pooled sample.ids:", paste(meth_pooled@sample.ids, collapse=", ")), logfile)
+
+df <- getData(meth_pooled)
+log_message(paste("df chr sample:", paste(sort(unique(df$chr)), collapse=", ")), logfile)
+
+# Validate WF1-derived data
+ ## normalize Ensembl to UCSC first
+  df$chr <- ifelse(grepl("^chr", df$chr), df$chr, paste0("chr", df$chr))
+  log_message(paste("sample chr after normalization:", paste(sort(unique(df$chr)), collapse=", ")), logfile)
+  log_message(paste("df rows after normalization:", nrow(df)), logfile)
+
+  ## fallback cleanup for genuinely invalid entries
+  invalid_chr <- sum(!grepl("^(chr)?([0-9]+|X|Y)$", df$chr))
+  if (invalid_chr > 0) {
+    log_message(paste("Found", invalid_chr, "invalid chr entries, applying cleanup"), logfile)
+    df$chr <- iconv(df$chr, from = "", to = "UTF-8", sub = NA)
+    df <- df[!is.na(df$chr), ]
+    df <- df[grepl("^chr(1[0-9]|[1-9]|X|Y)$", df$chr), ]
+  }
+
+  invalid_strand <- sum(df$strand == "" | is.na(df$strand))
+  if (invalid_strand > 0) {
+    log_message(paste("Found", invalid_strand, "invalid strand entries, replacing with '*'"), logfile)
+    df$strand[df$strand == "" | is.na(df$strand)] <- "*"
+  }
+
+# build GRanage manually 
+gr_wt <- GRanges(
+  seqnames = df$chr,
+  ranges   = IRanges(df$start, df$end),
+  strand   = "*",
+  meth     = df$numCs1 / df$coverage1 * 100
+)
+
+gr_wt <- sort(gr_wt)
+
+gr_ko <- GRanges(
+  seqnames = df$chr,
+  ranges   = IRanges(df$start, df$end),
+  strand   = "*",
+  meth     = df$numCs2 / df$coverage2 * 100
+)
+
+gr_ko <- sort(gr_ko)
+
+# filter invalid meth values after building GRanges
+gr_wt <- gr_wt[is.finite(gr_wt$meth) & gr_wt$meth >= 0 & gr_wt$meth <= 100, ]
+gr_ko <- gr_ko[is.finite(gr_ko$meth) & gr_ko$meth >= 0 & gr_ko$meth <= 100, ]
+log_message(paste("gr_wt after meth filter:", length(gr_wt)), logfile)
+log_message(paste("gr_ko after meth filter:", length(gr_ko)), logfile)
+
+```
+
+```{r}
+log_message("segmentation: CpG methylBaseDB from Workflow 1 is loaded and cleaned ", logfile)
+```
+
+
+```{r}
+##---- load full diff methybase obj RDS from Workflow 2 ----
+meth_diff <- readRDS(file.path(rds_workflow2,
+  paste0(params$analysis_name, comp_suffix, "_", cov_policy$tags, "_diff.rds")))
+
+df_diff <- getData(meth_diff)
+log_message(paste("df_diff chr sample:", paste(sort(unique(df_diff$chr)), collapse=", ")), logfile)
+
+# normalize Ensembl to UCSC
+df_diff$chr <- ifelse(grepl("^chr", df_diff$chr), df_diff$chr, paste0("chr", df_diff$chr))
+log_message(paste("sample chrs after normalization:", paste(sort(unique(df_diff$chr)), collapse=", ")), logfile)
+log_message(paste("df rows after normalization:", nrow(df_diff)), logfile)
+
+# validate chr
+invalid_chr <- sum(!grepl("^(chr)?([0-9]+|X|Y)$", df_diff$chr))
+if (invalid_chr > 0) {
+  log_message(paste("df_diff:", invalid_chr, "invalid chr entries -> applying cleanup"), logfile)
+  df_diff$chr <- iconv(df_diff$chr, from = "", to = "UTF-8", sub = NA)
+  df_diff <- df_diff[!is.na(df_diff$chr), ]
+  df_diff <- df_diff[grepl("^chr(1[0-9]|[1-9]|X|Y)$", df$chr), ]
+}
+
+# validate strand
+invalid_strand <- sum(df_diff$strand == "" | is.na(df_diff$strand))
+if (invalid_strand > 0) {
+  log_message(paste("df_diff:", invalid_strand, "invalid strand entries -> replacing with '*'"), logfile)
+  df_diff$strand[df_diff$strand == "" | is.na(df_diff$strand)] <- "*"
+}
+
+# build gr_diff from full diff signal
+gr_diff <- GRanges(
+  seqnames = df_diff$chr,
+  ranges   = IRanges(df_diff$start, df_diff$end),
+  strand   = "*",
+  meth     = df_diff$meth.diff
+)
+
+gr_diff <- sort(gr_diff)
+
+```
+```{r}
+log_message("segmentation: CpG methylDiffDB from Workflow 2 is loaded and cleaned ", logfile)
+```
+
+
+```{r}
+## ----helper: run_methseg() ----
+
+run_methseg <- function(
+  obj,
+  label,                  # input type
+  minSeg = 10,            # minimum number of CpGs per segment
+  maxInt = 100,           # maximum distance (bp) between CpGs to be considered continuous
+  G = 1:4,                # test 1-4 hidden states
+  diagnostic.plot = TRUE, # diagnostic plot
+  join.neighbours = TRUE  # neighbouring segments that cluster to the same seg.group are joined 
+) {
+  
+log_message(
+  paste("segmentation: running diagnostic run on", label), logfile)
+  
+  seg <- methSeg(
+    obj,
+    minSeg = minSeg, 
+    maxInt = maxInt, 
+    G = G,           
+    diagnostic.plot = diagnostic.plot,
+    join.neighbours = join.neighbours
+  )
+
+  seg$seg_source <- label
+  seg
+}
+
+```
+
+```{r}
+##---- Segmentation: diagnostic run----
+
+##----seg-wt----
+
+pdf(file.path(figures_dir, paste0(params$analysis_name, "_methSeg_diagnostics_wt.pdf")), width = 8, height = 6)
+seg_wt_diag <- run_methseg(
+  obj   = gr_wt,
+  label = "WT",
+  minSeg = 10,
+  maxInt = 100,
+  G = 1:4
+)
+dev.off()
+
+
+##----seg-ko----
+pdf(file.path(figures_dir, paste0(params$analysis_name, "_methSeg_diagnostics_ko.pdf")), width = 8, height = 6)
+seg_ko_diag <- run_methseg(
+  obj   = gr_ko,
+  label = "KO",
+  minSeg = 10,
+  maxInt = 100,
+  G = 1:4
+)
+dev.off()
+
+
+##----seg-diff----
+pdf(file.path(figures_dir, paste0(params$analysis_name, "_methSeg_diagnostics_diff.pdf")), width = 8, height = 6)
+seg_diff_diag <- run_methseg(
+  obj   = gr_diff,
+  label = "Diff",
+  minSeg = 10,
+  maxInt = 100,
+  G = 1:4
+)
+dev.off()
+
+```
+
+```{r}
+## ---- make decision ----
+
+G_FINAL_WT   <- params$G_final_WT
+G_FINAL_KO   <- params$G_final_KO
+G_FINAL_DIFF <- params$G_final_DIFF
+
+missing_G <- c(
+  WT   = is.null(G_FINAL_WT),
+  KO   = is.null(G_FINAL_KO),
+  DIFF = is.null(G_FINAL_DIFF)
+)
+
+if (any(missing_G)) {
+
+log_message(
+  paste0(
+    "WF4 halted intentionally. Missing final G for: ",
+    paste(names(missing_G)[missing_G], collapse = ", ")
+  ),
+  logfile
+)
+
+stop("WF4 requires final segmentation thresholds before WF5.")
+  knitr::knit_exit()
+
+}
+
+
+log_message(
+  paste0(
+    "segmentation: final G selected -> ",
+    "WT=", G_FINAL_WT, ", ",
+    "KO=", G_FINAL_KO, ", ",
+    "DIFF=", G_FINAL_DIFF
+  ),
+  logfile
+)
+```
+
+
+
+```{r}
+## ---- Segmentation: final run ----
+
+##----seg-wt----
+pdf(file.path(figures_dir, paste0(params$analysis_name, "_methSeg_final_wt.pdf")), width = 8, height = 6)
+seg_wt <- run_methseg(
+  obj   = gr_wt,
+  label = "WT",
+  G = G_FINAL_WT
+  
+)
+dev.off()
+
+#export
+saveRDS(seg_wt, file.path(rds_workflow, paste0(params$analysis_name, "_methSeg_wt_G", G_FINAL_WT, ".rds")))
+methSeg2bed(seg_wt, file.path(tables_dir, paste0(params$analysis_name, "_methSeg_wt_G", G_FINAL_WT, ".bed")))
+
+
+##----seg-ko----
+pdf(file.path(figures_dir, paste0(params$analysis_name, "_methSeg_final_ko.pdf")), width = 8, height = 6)
+seg_ko <- run_methseg(
+  obj   = gr_ko,
+  label = "KO",
+  G = G_FINAL_KO
+)
+dev.off()
+
+#export
+saveRDS(seg_ko, file.path(rds_workflow, paste0(params$analysis_name, "_methSeg_ko_G", G_FINAL_KO, ".rds")))
+methSeg2bed(seg_ko, file.path(tables_dir, paste0(params$analysis_name, "_methSeg_ko_G", G_FINAL_KO, ".bed")))
+
+##----seg-diff----
+pdf(file.path(figures_dir, paste0(params$analysis_name, "_methSeg_final_diff.pdf")), width = 8, height = 6)
+seg_diff <- run_methseg(
+  obj   = gr_diff,
+  label = "Diff_signal",
+  G = G_FINAL_DIFF
+)
+dev.off()
+
+# export
+saveRDS(seg_diff, file.path(rds_workflow, paste0(params$analysis_name, "_methSeg_diff_G", G_FINAL_DIFF, ".rds")))
+methSeg2bed(seg_diff, file.path(tables_dir, paste0(params$analysis_name, "_methSeg_diff_G", G_FINAL_DIFF, ".bed")))
+
+
+#inspect
+colnames(mcols(seg_wt))
+colnames(mcols(seg_ko))
+colnames(mcols(seg_diff))
+
+table(seg_wt$seg.group)
+table(seg_ko$seg.group)
+table(seg_diff$seg.group)
+
+tapply(seg_wt$seg.mean, seg_wt$seg.group, median)
+tapply(seg_ko$seg.mean, seg_ko$seg.group, median)
+tapply(seg_diff$seg.mean, seg_diff$seg.group, median)
+
+```
+```{r}
+log_message("segmentation: final run completed for wt, ko and diff ", logfile)
+```
+
+
+```{r}
+#---- label class ----
+label_seg_classes <- function(seg, type = c("meth", "diff")) {
+
+  type <- match.arg(type)
+
+  # compute mean per group
+  means <- tapply(seg$seg.mean, seg$seg.group, mean)
+
+  # order groups by methylation
+  ord <- names(sort(means))
+  G <- length(ord)
+
+  # choose labels depending on type + G
+  if (type == "meth") {
+
+    if (G == 2) {
+      labs <- c("LMR", "HMR")
+    } else if (G == 3) {
+      labs <- c("LMR", "PMR", "HMR")
+    } else {
+      labs <- paste0("State", seq_len(G))
+    }
+
+  } else if (type == "diff") {
+
+    if (G == 3) {
+      labs <- c("Hypo", "Neutral", "Hyper")
+    } else if (G == 2) {
+      labs <- c("Loss", "Gain")
+    } else {
+      labs <- paste0("State", seq_len(G))
+    }
+  }
+
+  # map labels to ordered groups
+  map <- setNames(labs, ord)
+
+  seg$seg_class <- map[as.character(seg$seg.group)]
+
+  # enforce ordered factor
+  seg$seg_class <- factor(seg$seg_class, levels = labs, ordered = TRUE)
+
+  return(seg)
+}
+
+# call
+seg_wt   <- label_seg_classes(seg_wt,   type = "meth")
+seg_ko   <- label_seg_classes(seg_ko,   type = "meth")
+seg_diff <- label_seg_classes(seg_diff, type = "diff")
+
+# check
+tapply(seg_wt$seg.mean, seg_wt$seg_class, mean)
+tapply(seg_ko$seg.mean, seg_ko$seg_class, mean)
+tapply(seg_diff$seg.mean, seg_diff$seg_class, mean)
+```
+
+```{r}
+log_message("segmentation complete: class is labelled ", logfile)
+```
+
+## 2. seg transition: wt>ko
+
+```{r}
+## ---- helper: computer seg transitions () ----
+compute_seg_transitions <- function(wt_seg, ko_seg, min_recip = 0.5) {
+
+  stopifnot(
+    "seg_class" %in% colnames(mcols(wt_seg)),
+    "seg_class" %in% colnames(mcols(ko_seg))
+  )
+
+  ## find overlaps
+  hits <- findOverlaps(wt_seg, ko_seg, ignore.strand = TRUE)
+
+  if (length(hits) == 0) {
+    log_message("transition: no overlaps between WT and KO segments, skipping", logfile)
+    return(NULL)
+  }
+
+  ## compute overlap ranges
+  wt_hits <- wt_seg[queryHits(hits)]
+  ko_hits <- ko_seg[subjectHits(hits)]
+
+  olap <- pintersect(wt_hits, ko_hits)
+  olap_width <- width(olap)
+
+  wt_len <- width(wt_hits)
+  ko_len <- width(ko_hits)
+
+  ## reciprocal overlap filter
+  keep <- (olap_width / wt_len >= min_recip) &
+          (olap_width / ko_len >= min_recip)
+
+  if (!any(keep)) {
+    log_message("transition: no overlaps passed min_recip threshold, skipping", logfile)
+    return(NULL)
+  }
+ 
+  ## build filtered data frame
+  df <- data.frame(
+    wt_idx     = queryHits(hits)[keep],
+    ko_idx     = subjectHits(hits)[keep],
+    wt_class   = wt_seg$seg_class[queryHits(hits)[keep]],
+    ko_class   = ko_seg$seg_class[subjectHits(hits)[keep]],
+    overlap_bp = olap_width[keep]
+  )
+
+  ## for each WT segment, keep KO class with max overlap
+  best <- aggregate(
+    overlap_bp ~ wt_idx + wt_class + ko_class,
+    data = df,
+    sum
+  )
+
+  best <- best[order(best$wt_idx, -best$overlap_bp), ]
+  best <- best[!duplicated(best$wt_idx), ]
+
+  ## build transition table
+  transitions <- data.frame(
+    wt_idx     = best$wt_idx,
+    wt_class   = best$wt_class,
+    ko_class   = best$ko_class,
+    transition = paste0(best$wt_class, "->", best$ko_class),
+    overlap_bp = best$overlap_bp
+  )
+
+  return(transitions)
+}
+```
+
+```{r}
+## ---- run wt-ko transition ----
+trans_wt_ko <- compute_seg_transitions(seg_wt, seg_ko, params$min_recip)
+
+# check 
+skip_transition <- is.null(trans_wt_ko) || nrow(trans_wt_ko) == 0
+
+if (skip_transition) log_message("transition analysis skipped, trans_wt_ko is empty", logfile)
+
+# check 
+table(trans_wt_ko$wt_class, trans_wt_ko$ko_class)
+
+# export
+write.csv(
+  trans_wt_ko,
+  file.path(tables_dir, paste0(params$analysis_name, "_WT_KO_seg_transitions.csv")),
+  row.names = FALSE
+)
+
+log_message(
+  paste0(
+    "transition: WT-KO segment transitions completed (reciprocal overlap: ",
+    params$min_recip,
+    "); seg_transitions.csv saved"
+  ),
+  logfile
+)
+```
+
+
+```{r}
+# ---- transition coverage summary ----
+if (!skip_transition) {
+# WT segment count
+wt_total <- length(seg_wt)
+wt_used  <- length(unique(trans_wt_ko$wt_idx))
+wt_drop  <- wt_total - wt_used
+wt_drop_pct <- round(wt_drop / wt_total * 100, 2)
+
+# WT bp coverage
+wt_total_bp <- sum(width(seg_wt))
+wt_retained_bp <- sum(width(seg_wt[unique(trans_wt_ko$wt_idx)]))
+wt_bp_drop_pct <- round((wt_total_bp - wt_retained_bp) / wt_total_bp * 100, 2)
+
+log_message(
+  paste0(
+    "Transition summary: ",
+    "WT segments retained=", wt_used, "/", wt_total,
+    " (drop=", wt_drop_pct, "%); ",
+    "WT bp drop=", wt_bp_drop_pct, "%"
+  ),
+  logfile
+)
+}
+```
+
+## 3. seg annotation: wt/ko/diff/trans
+
+```{r}
+#---- load annot data ----
+# define reference directory (nf run)
+ref_dir <- params$ref_dir
+
+# define reference directory (interactive run)
+
+source(file.path(params$pipeline_dir, "helpers", "load_reference_mm10.R"))
+
+ref <- load_reference_mm10(ref_dir)
+
+gene_parts  <- ref$gene_parts
+te_gr       <- ref$te_gr
+ltr_gr      <- ref$ltr_gr
+cpg_gr      <- ref$cpg_gr
+enhancer_gr <- ref$enhancer_gr
+
+#check
+class(gene_parts)
+class(te_gr)
+class(ltr_gr)
+class(cpg_gr)
+class(enhancer_gr)
+
+seqlevels(gene_parts)
+seqlevels(te_gr)
+seqlevels(ltr_gr)
+seqlevels(cpg_gr)
+seqlevels(enhancer_gr)
+```
+
+
+```{r}
+##---- normalize seqinfo ----
+seqlevelsStyle(seg_wt)   <- "UCSC"
+seqlevelsStyle(seg_ko)   <- "UCSC"
+seqlevelsStyle(seg_diff) <- "UCSC"
+seg_wt   <- keepStandardChromosomes(seg_wt, pruning.mode = "coarse")
+seg_ko   <- keepStandardChromosomes(seg_ko, pruning.mode = "coarse")
+seg_diff <- keepStandardChromosomes(seg_diff, pruning.mode = "coarse")
+
+```
+
+```{r}
+log_message("seg annotation:  ref data loaded ", logfile)
+```
+
+```{r}
+#---- universe helper for annotation----
+# input
+# query_gr        : GRanges (segments or transitions)
+# group_col       : character (column in mcols(query_gr))
+# annot_gr        : GRanges (annotation features)
+# annot_col       : character | NULL (subclass column in annot_gr)
+# annot_name      : character (label when annot_col is NULL)
+# 
+# output
+# group        : seg_class OR transition
+# annot        : annotation label (TE / promoter / CGI / LTR / etc.)
+# n_segments   : number of overlapping query ranges
+# overlap_bp   : total bp overlap
+
+annotate_by_group <- function(
+  query_gr,
+  group_col,
+  annot_gr,
+  annot_col  = NULL,
+  annot_name = NULL
+) {
+  # ---- log annotation call ----
+  if (exists("logfile", inherits = TRUE)) {
+  
+    annot_desc <- if (is.null(annot_col)) {
+      annot_name
+    } else {
+      paste0("column '", annot_col, "'")
+    }
+  
+    log_message(
+      paste0(
+        "annotation: group_col='", group_col,
+        "' annotated using ", annot_desc
+      ),
+      logfile
+    )
+  }
+  stopifnot(group_col %in% colnames(mcols(query_gr)))
+
+  ## overlaps
+  hits <- findOverlaps(query_gr, annot_gr, ignore.strand = TRUE)
+
+  if (length(hits) == 0) {
+    return(
+      data.frame(
+        group        = character(),
+        annot        = character(),
+        n_segments   = integer(),
+        overlap_bp   = numeric()
+      )
+    )
+  }
+
+  ## compute bp overlap
+  olap <- pintersect(
+    query_gr[queryHits(hits)],
+    annot_gr[subjectHits(hits)]
+  )
+  
+  ## extract grouping
+  group_val <- mcols(query_gr)[[group_col]][queryHits(hits)]
+
+  ## extract annotation subclass (or fixed name)
+  if (is.null(annot_col)) {
+    annot_val <- annot_name
+  } else {
+    stopifnot(annot_col %in% colnames(mcols(annot_gr)))
+    annot_val <- mcols(annot_gr)[[annot_col]][subjectHits(hits)]
+  }
+
+  df <- data.frame(
+  group = group_val,
+  annot = annot_val
+  )
+  df$olap_start <- start(olap)
+  df$olap_end   <- end(olap)
+  df$seqnames   <- as.character(seqnames(olap))
+  
+  res <- do.call(rbind, lapply(split(seq_len(nrow(df)),
+      interaction(df$group, df$annot, drop = TRUE)), function(idx) {
+  
+    gr_tmp <- GRanges(
+      seqnames = df$seqnames[idx],
+      ranges   = IRanges(df$olap_start[idx], df$olap_end[idx])
+    )
+  
+    gr_tmp <- reduce(gr_tmp)
+  
+    data.frame(
+      group        = df$group[idx][1],
+      annot        = df$annot[idx][1],
+      n_segments   = length(unique(queryHits(hits)[idx])), #unique query segments per group x annot
+      overlap_bp   = sum(width(gr_tmp))
+    )
+  }))
+
+  rownames(res) <- NULL
+  res
+  }
+
+```
+
+```{r}
+#---- call: seg level annotation----
+
+##---seg level single class TE ----
+te_wt <- annotate_by_group(
+  query_gr   = seg_wt,
+  group_col  = "seg_class",
+  annot_gr   = te_gr,
+  annot_name = "TE"
+)
+
+te_ko <- annotate_by_group(
+  query_gr   = seg_ko,
+  group_col  = "seg_class",
+  annot_gr   = te_gr,
+  annot_name = "TE"
+)
+
+te_diff <- annotate_by_group(
+  query_gr   = seg_diff,
+  group_col  = "seg_class",
+  annot_gr   = te_gr,
+  annot_name = "TE"
+)
+
+
+##---seg level single class Enhancer ----
+enh_wt <- annotate_by_group(
+  seg_wt,
+  "seg_class",
+  enhancer_gr,
+  annot_name = "Enhancer"
+)
+enh_ko <- annotate_by_group(
+  seg_ko,
+  "seg_class",
+  enhancer_gr,
+  annot_name = "Enhancer"
+)
+enh_diff <- annotate_by_group(
+  seg_diff,
+  "seg_class",
+  enhancer_gr,
+  annot_name = "Enhancer"
+)
+
+##---seg level multi class gene part ----
+# gene part is a list of gr
+gene_wt <- do.call(
+  rbind,
+  lapply(names(gene_parts), function(part) {
+    annotate_by_group(
+      query_gr   = seg_wt,
+      group_col  = "seg_class",
+      annot_gr   = gene_parts[[part]],
+      annot_name = part
+    )
+  })
+) 
+gene_ko <- do.call(
+  rbind,
+  lapply(names(gene_parts), function(part) {
+    annotate_by_group(
+      query_gr   = seg_ko,
+      group_col  = "seg_class",
+      annot_gr   = gene_parts[[part]],
+      annot_name = part
+    )
+  })
+) 
+
+gene_diff <- do.call(
+  rbind,
+  lapply(names(gene_parts), function(part) {
+    annotate_by_group(
+      query_gr   = seg_diff,
+      group_col  = "seg_class",
+      annot_gr   = gene_parts[[part]],
+      annot_name = part
+    )
+  })
+) 
+
+##---seg level multi class CpG features----
+cpg_wt <- annotate_by_group(
+  query_gr  = seg_wt,
+  group_col = "seg_class",
+  annot_gr  = cpg_gr,
+  annot_col = "class"   # island / shore / shelf / open_sea
+)
+cpg_ko <- annotate_by_group(
+  query_gr  = seg_ko,
+  group_col = "seg_class",
+  annot_gr  = cpg_gr,
+  annot_col = "class"   # island / shore / shelf / open_sea
+)
+cpg_diff <- annotate_by_group(
+  query_gr  = seg_diff,
+  group_col = "seg_class",
+  annot_gr  = cpg_gr,
+  annot_col = "class"   # island / shore / shelf / open_sea
+)
+
+
+##---seg level multi class TE class----
+
+te_class_wt <- annotate_by_group(
+  query_gr  = seg_wt,
+  group_col = "seg_class",
+  annot_gr  = te_gr,
+  annot_col = "repClass"   
+)
+te_class_ko <- annotate_by_group(
+  query_gr  = seg_ko,
+  group_col = "seg_class",
+  annot_gr  = te_gr,
+  annot_col = "repClass"  
+)
+te_class_diff <- annotate_by_group(
+  query_gr  = seg_diff,
+  group_col = "seg_class",
+  annot_gr  = te_gr,
+  annot_col = "repClass"   
+)
+
+##---seg level multi class LTR family----
+
+ltr_family_wt <- annotate_by_group(
+  query_gr  = seg_wt,
+  group_col = "seg_class",
+  annot_gr  = ltr_gr,
+  annot_col = "repFamily"   
+)
+ltr_family_ko <- annotate_by_group(
+  query_gr  = seg_ko,
+  group_col = "seg_class",
+  annot_gr  = ltr_gr,
+  annot_col = "repFamily"  
+)
+ltr_family_diff <- annotate_by_group(
+  query_gr  = seg_diff,
+  group_col = "seg_class",
+  annot_gr  = ltr_gr,
+  annot_col = "repFamily"   
+)
+
+
+```
+
+```{r}
+log_message("seg annotation:  seg level annotation completed ", logfile)
+```
+
+
+```{r}
+# ---- call: transition level annotation ----
+# build transition GRanges (WT-anchored)
+trans_gr <- seg_wt[trans_wt_ko$wt_idx]
+mcols(trans_gr)
+mcols(trans_gr) <- cbind(mcols(trans_gr), trans_wt_ko[, c("ko_class", "transition", "overlap_bp")])
+mcols(trans_gr)
+
+if (!skip_transition) {
+
+##---transition level single class TE ----
+trans_te <- annotate_by_group(
+  query_gr   = trans_gr,
+  group_col  = "transition",
+  annot_gr   = te_gr,
+  annot_name = "TE"
+)
+
+
+##---transition level single class Enhancer  ----
+trans_enh <- annotate_by_group(
+  query_gr   = trans_gr,
+  group_col  = "transition",
+  annot_gr   = enhancer_gr,
+  annot_name = "Enhancer"
+)
+
+##---transition level multi class gene part ----
+
+# gene part is a list of gr
+trans_gene <- do.call(
+  rbind,
+  lapply(names(gene_parts), function(part) {
+    annotate_by_group(
+      query_gr   = trans_gr,
+      group_col  = "transition",
+      annot_gr   = gene_parts[[part]],
+      annot_name = part
+    )
+  })
+) 
+
+##---transition level multi class CpG feature ----
+trans_cpg <- annotate_by_group(
+  query_gr  = trans_gr,
+  group_col = "transition",
+  annot_gr  = cpg_gr,
+  annot_col = "class"   
+)
+
+##---transition level multi class TE class  ----
+trans_te_class <- annotate_by_group(
+  query_gr  = trans_gr,
+  group_col = "transition",
+  annot_gr  = te_gr,
+  annot_col = "repClass"   
+)
+
+##---transition level multi class LTR family  ----
+trans_ltr_family <- annotate_by_group(
+  query_gr  = trans_gr,
+  group_col = "transition",
+  annot_gr  = ltr_gr,
+  annot_col = "repFamily"   
+)
+
+log_message("seg annotation:  trans level annotation completed ", logfile)
+
+#----summarize and export annotation ----
+
+##---- helper: calculate fraction/class ----
+add_fraction_by_group <- function(
+  annot_df,
+  query_gr,
+  group_col
+) {
+
+  ## total bp per group
+  total_bp <- tapply(
+    width(query_gr),
+    mcols(query_gr)[[group_col]],
+    sum
+  )
+
+  ## attach denominator
+  annot_df$total_group_bp <- total_bp[annot_df$group]
+
+  ## compute fraction
+  annot_df$frac_bp <- annot_df$overlap_bp / annot_df$total_group_bp
+
+  annot_df
+}
+
+##---- add frac to seg level single class ----
+te_wt_frac <- add_fraction_by_group(te_wt, seg_wt, "seg_class")
+te_ko_frac <- add_fraction_by_group(te_ko, seg_ko, "seg_class")
+te_diff_frac <- add_fraction_by_group(te_diff, seg_diff, "seg_class")
+
+enh_wt_frac <- add_fraction_by_group(enh_wt, seg_wt, "seg_class")
+enh_ko_frac <- add_fraction_by_group(enh_ko, seg_ko, "seg_class")
+enh_diff_frac <- add_fraction_by_group(enh_diff, seg_diff, "seg_class")
+
+##---- add frac to seg level multi class ----
+gene_wt_frac <- add_fraction_by_group(gene_wt, seg_wt, "seg_class")
+gene_ko_frac <- add_fraction_by_group(gene_ko, seg_ko, "seg_class")
+gene_diff_frac <- add_fraction_by_group(gene_diff, seg_diff, "seg_class")
+
+cpg_wt_frac <- add_fraction_by_group(cpg_wt, seg_wt, "seg_class")
+cpg_ko_frac <- add_fraction_by_group(cpg_ko, seg_ko, "seg_class")
+cpg_diff_frac <- add_fraction_by_group(cpg_diff, seg_diff, "seg_class")
+
+te_class_wt_frac <- add_fraction_by_group(te_class_wt, seg_wt, "seg_class")
+te_class_ko_frac <- add_fraction_by_group(te_class_ko, seg_ko, "seg_class")
+te_class_diff_frac <- add_fraction_by_group(te_class_diff, seg_diff, "seg_class")
+
+ltr_family_wt_frac <- add_fraction_by_group(ltr_family_wt, seg_wt, "seg_class")
+ltr_family_ko_frac <- add_fraction_by_group(ltr_family_ko, seg_ko, "seg_class")
+ltr_family_diff_frac <- add_fraction_by_group(ltr_family_diff, seg_diff, "seg_class")
+
+
+##---- add frac to trans level single class ----
+
+trans_te_frac <- add_fraction_by_group(trans_te, trans_gr, "transition")
+trans_enh_frac <- add_fraction_by_group(trans_enh, trans_gr, "transition")
+
+##---- add frac to trans level multi class ----
+
+trans_gene_frac <- add_fraction_by_group(trans_gene, trans_gr, "transition")
+trans_cpg_frac <- add_fraction_by_group(trans_cpg, trans_gr, "transition")
+trans_te_class_frac <- add_fraction_by_group(trans_te_class, trans_gr, "transition")
+trans_ltr_family_frac <- add_fraction_by_group(trans_ltr_family, trans_gr, "transition")
+
+##---- bind and export ----
+# WT
+seg_wt_annot <- rbind(
+  transform(te_wt_frac, annot_level = "TE_all", state = "WT"),
+  transform(enh_wt_frac, annot_level = "Enhancer", state = "WT"),
+  transform(gene_wt_frac, annot_level = "Gene_part", state = "WT"),
+  transform(cpg_wt_frac, annot_level = "CpG_class", state = "WT"),
+  transform(te_class_wt_frac, annot_level = "TE_class", state = "WT"),
+  transform(ltr_family_wt_frac, annot_level = "LTR_family", state = "WT")
+)
+
+write.csv(
+  seg_wt_annot,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_seg_class_annotation_WT.csv")
+  ),
+  row.names = FALSE
+)
+
+# KO
+seg_ko_annot <- rbind(
+  transform(te_ko_frac, annot_level = "TE_all", state = "KO"),
+  transform(enh_ko_frac, annot_level = "Enhancer", state = "KO"),
+  transform(gene_ko_frac, annot_level = "Gene_part", state = "KO"),
+  transform(cpg_ko_frac, annot_level = "CpG_class", state = "KO"),
+  transform(te_class_ko_frac, annot_level = "TE_class", state = "KO"),
+  transform(ltr_family_ko_frac, annot_level = "LTR_family", state = "KO")
+)
+
+write.csv(
+  seg_ko_annot,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_seg_class_annotation_KO.csv")
+  ),
+  row.names = FALSE
+)
+
+# DIFF
+seg_diff_annot <- rbind(
+  transform(te_diff_frac, annot_level = "TE_all", state = "DIFF"),
+  transform(enh_diff_frac, annot_level = "Enhancer", state = "DIFF"),
+  transform(gene_diff_frac, annot_level = "Gene_part", state = "DIFF"),
+  transform(cpg_diff_frac, annot_level = "CpG_class", state = "DIFF"),
+  transform(te_class_diff_frac, annot_level = "TE_class", state = "DIFF"),
+  transform(ltr_family_diff_frac, annot_level = "LTR_family", state = "DIFF")
+)
+
+write.csv(
+  seg_diff_annot,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_seg_class_annotation_DIFF.csv")
+  ),
+  row.names = FALSE
+)
+
+
+# TRANSITION
+trans_annot <- rbind(
+  transform(trans_te_frac, annot_level = "TE_all"),
+  transform(trans_enh_frac, annot_level = "Enhancer"),
+  transform(trans_gene_frac, annot_level = "Gene_part"),
+  transform(trans_cpg_frac, annot_level = "CpG_class"),
+  transform(trans_te_class_frac, annot_level = "TE_class"),
+  transform(trans_ltr_family_frac, annot_level = "LTR_family")
+)
+
+write.csv(
+  trans_annot,
+  file.path(
+    tables_dir,
+    paste0(params$analysis_name, "_WT_KO_seg_transition_annotation.csv")
+  ),
+  row.names = FALSE
+)
+}
+```
+
+```{r}
+log_message("seg annotation: frac_bp per class calculated and annotation.csv saved ", logfile)
+```
+
+```{r}
+log_message("Part1: data preparation complete (segmentation; seg transition; seg annotation) ", logfile)
+```
+
+
+# PART2: Methylome State Architecture (seg_wt/ko based)
+
+```{r}
+log_message("Part2: seg_wt/ko based Methylome State Architecture start ", logfile)
+```
+
+
+## 1. segment properties: seg_wt/seg_ko 
+```{r}
+## ---- helper: analyze_segments() ----
+  analyze_segments <- function(
+  seg,
+  label,
+  save_summary = TRUE
+  ) {
+
+  stopifnot("seg_class" %in% colnames(mcols(seg)))
+
+  ## prepare per-segment data ONCE
+  df <- as.data.frame(mcols(seg))
+  df$seg_length <- width(seg)
+  df$log10_seg_length <- log10(df$seg_length)
+
+  #cls <- unique(df$seg_class)
+  cls <- levels(seg$seg_class)
+  pal <- workflow_colors(cls)
+  col_map <- setNames(pal, cls)
+  
+  
+  ## -------------------------
+  ## Plot 1: length vs seg.mean scatter
+  ## -------------------------
+  #pdf(
+  #  file.path(
+  #    figures_dir,
+  #    paste0(params$analysis_name, "_seg_class_length_vs_mean_", label, ".pdf")
+  #  ),
+  #  width = 8, height = 6
+  #)
+
+  #plot(
+  #  df$seg.mean,
+  #  df$log10_seg_length,
+  # col = col_map[df$seg_class],
+  #  pch = 16,
+  #  cex = 0.5,
+  #  xlab = "seg_mean %", 
+  #  ylab = "log10(seg_length, bp)",
+  #  main = label
+  #)
+  #legend(
+  #"topright",
+  #legend = names(col_map),
+  #col = col_map,
+  #pch = 16,
+ # cex = 0.8,
+ # bty = "n"
+ # )
+  #dev.off()
+
+plot_length_mean_scatter <- function() {
+
+  plot(
+    df$seg.mean,
+    df$log10_seg_length,
+    col = col_map[df$seg_class],
+    pch = 16,
+    cex = 0.5,
+    xlab = "seg_mean %",
+    ylab = "log10(seg_length, bp)",
+    main = label
+  )
+
+  legend(
+    "topright",
+    legend = names(col_map),
+    col = col_map,
+    pch = 16,
+    cex = 0.8,
+    bty = "n"
+  )
+}
+
+## save PDF
+pdf(
+  file.path(
+    figures_dir,
+    paste0(
+      params$analysis_name,
+      "_seg_class_length_vs_mean_",
+      label,
+      ".pdf"
+    )
+  ),
+  width = 8,
+  height = 6
+)
+
+plot_length_mean_scatter()
+dev.off()
+
+## save PNG
+png(
+  file.path(
+    figures_dir,
+    paste0(
+      params$analysis_name,
+      "_seg_class_length_vs_mean_",
+      label,
+      ".png"
+    )
+  ),
+  width = 8,
+  height = 6,
+  units = "in",
+  res = 300
+)
+
+plot_length_mean_scatter()
+dev.off()
+  
+  ## -------------------------
+  ## Plot 2: length histogram
+  ## -------------------------
+  p <- ggplot(df, aes(x = log10_seg_length, fill = seg_class)) +
+    geom_histogram(
+      bins = 40,
+      color = "black",
+      alpha = 0.7
+    ) +
+    facet_wrap(~ seg_class, scales = "free_y") +
+    scale_fill_manual(values = workflow_colors(unique(df$seg_class))) +
+    labs(
+      x = "log10(seg_length, bp)",
+      y = "Frequency",
+      title = paste0(label, "_Segment Length Distribution")
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      legend.position = "none",
+      panel.grid = element_blank()
+    )
+
+  ggsave(
+    filename = file.path(
+      figures_dir,
+      paste0(params$analysis_name, "_seg_class_length_hist_", label, ".pdf")
+    ),
+    plot = p,
+    width = 8,
+    height = 6
+  )
+  ## -------------------------
+  ## Plot 3: seg.mean by class  boxplot (optional for better labeling)
+  ## -------------------------
+  pdf(
+    file.path(
+      figures_dir,
+      paste0(params$analysis_name, "_seg_class_mean_", label, ".pdf" )
+    ),
+    width = 8, height = 6
+  )
+
+  boxplot(
+    seg.mean ~ seg_class,
+    data = df,
+    outline = FALSE,
+    col = pal,
+    ylab = "Seg_mean %",
+    xlab = "seg_class",
+    main = label
+  )
+  dev.off()
+
+  ## -------------------------
+  ## Plot 4: log10 segment lengths boxplot (optional for better labeling)
+  ## -------------------------
+  pdf(
+    file.path(
+      figures_dir,
+      paste0(params$analysis_name, "_seg_class_length_", label, ".pdf")
+    ),
+    width = 8, height = 6
+  )
+
+  boxplot(
+    log10_seg_length ~ seg_class,
+    data = df,
+    outline = FALSE,
+    col = pal,
+    ylab = "log10(seg_length, bp)",
+    xlab = "seg_class",
+    main = label
+  )
+  dev.off()
+  
+  ## -------------------------
+  ##  Summary table
+  ## -------------------------
+  
+    summary <- aggregate(
+      cbind(seg_length, log10_seg_length, seg.mean) ~ seg_class,
+      data = df,
+      FUN = function(x) {
+        c(
+          n      = length(x),
+          mean   = mean(x, na.rm = TRUE),
+          median = median(x, na.rm = TRUE)
+        )
+      }
+    )
+    
+    unpack <- function(x) {
+      data.frame(
+        n      = x[, "n"],
+        mean   = x[, "mean"],
+        median = x[, "median"]
+      )
+    }
+    
+    out <- data.frame(
+      seg_class             = summary$seg_class,
+      n_segments            = unpack(summary$seg_length)$n,
+    
+      length_mean           = unpack(summary$seg_length)$mean,
+      length_median         = unpack(summary$seg_length)$median,
+    
+      log10_length_mean     = unpack(summary$log10_seg_length)$mean,
+      log10_length_median   = unpack(summary$log10_seg_length)$median,
+    
+      segmean_mean          = unpack(summary$seg.mean)$mean,
+      segmean_median        = unpack(summary$seg.mean)$median
+    )
+
+
+  if (save_summary) {
+    write.csv(
+    out,
+    file.path(
+      tables_dir,
+      paste0(params$analysis_name, "_seg_class_summary_", label, ".csv")
+    ),
+    row.names = FALSE
+    )
+    }
+
+  return(out)
+}
+
+```
+
+```{r}
+##---- analyze_segments: WT and KO ---- 
+summary_wt_seg   <- analyze_segments(seg_wt,   "WT")
+summary_ko_seg   <- analyze_segments(seg_ko,   "KO")
+```
+
+```{r}
+log_message("State architecture: segment properties are summarized and plotted for seg wt/ko/diff", logfile)
+```
+
+
+## 2. annotation redistribution: seg_wt > seg_ko
+Do architectural states change genomic composition in KO?
+To test compositional remodeling.
+```{r}
+#----compute redistribution fraction ----
+## bind wt/ko 
+seg_annot_wtko <- rbind(
+  seg_wt_annot,
+  seg_ko_annot
+)
+
+## genome-wide overlap per annotation, wt anchored
+total_annot_bp <- aggregate(
+  overlap_bp ~ annot + annot_level,
+  data = seg_wt_annot,
+  sum
+)
+
+## merge 
+annot_distribution <- merge(
+  seg_annot_wtko,
+  total_annot_bp,
+  by = c("annot","annot_level"),
+  suffixes = c("", "_genome")
+)
+
+## Compute absolute redistribution fraction
+annot_distribution$frac_annot <-
+  annot_distribution$overlap_bp /
+  annot_distribution$overlap_bp_genome
+
+## sanity check, should all be ~1
+aggregate(frac_annot ~ annot + annot_level + state,
+          data = annot_distribution,
+          sum)
+
+```
+
+```{r}
+#---- plot redistribution log2FC ----
+# convert to wide
+annot_distribution_wide<- pivot_wider(
+  annot_distribution,
+  id_cols = c(group, annot, annot_level),
+  names_from = state,
+  values_from = frac_annot
+)
+
+# compute log2 fc
+annot_distribution_wide$log2FC <- log2(
+  (annot_distribution_wide$KO + 1e-6) /
+  (annot_distribution_wide$WT + 1e-6)
+)
+
+# filter and set plot order
+annot_distribution_wide <- annot_distribution_wide %>%
+  mutate(annot_level = factor(
+    annot_level,
+    levels = c(
+      "TE_all",
+      "TE_class",
+      "LTR_family",
+      "Gene_part",
+      "CpG_class",
+      "Enhancer"
+    ))) %>% 
+  filter(!(annot_level == "LTR_family" & grepl("\\?", annot))) %>%
+  mutate(group = factor(group, levels = c("LMR", "PMR", "HMR")))  
+ 
+ #%>% filter(abs(log2FC) > 0.3) #only show log2FC>0.3,  ~ 1.23-fold change.
+
+
+p <- ggplot(annot_distribution_wide,
+       aes(x = group, y = annot, fill = log2FC)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(
+    low = "#8DA0CBFF",
+    mid = "white",
+    high = "#FC8D62FF",
+    midpoint = 0
+  ) +
+  facet_wrap(~ annot_level, scales = "free_y") +
+  labs(
+    title = "KO vs WT annotation redistribution",
+    #subtitle = "showing log2FC>0.3 (FC> 1.23)",
+    x = "Segmentation class",
+    y = "Annotation",
+    fill = "log2FC"
+  ) +
+  theme_minimal(base_size = 11)
+
+ggsave(
+    filename = file.path(
+      figures_dir,
+      paste0(params$analysis_name, "_seg_wt_ko_annot_redistribution.pdf")
+    ),
+    plot = p,
+    width = 8,
+    height = 6
+  )
+```
+
+```{r}
+log_message("State architecture: WT-KO annotation redistribution completed; |log2FC| > 0.3 results plotted", logfile)
+```
+
+## 3. Transition stability: seg_trans
+```{r}
+#---- check architecture stability ----
+
+## Total WT basepairs per class
+wt_total_bp <- tapply(width(seg_wt), seg_wt$seg_class, sum)
+wt_total_bp
+
+## Overlapping BP matrix
+trans_bp_mat <- xtabs(overlap_bp ~ wt_class + ko_class, data = trans_wt_ko)
+trans_bp_mat
+
+## retained fraction
+total_retained_bp <- sum(trans_bp_mat)
+retained_fraction <- total_retained_bp / sum(wt_total_bp)
+retained_fraction
+
+# check magnitude of architectural change.
+diag_frac <- sum(diag(trans_bp_mat)) / total_retained_bp
+diag_frac
+
+# if 0.7 -> very stable 
+# 0.5-0.7 -> moderate redistribution
+# <0.5 -> major structural change
+# The KO does NOT reorganize methylation architecture dramatically.
+```
+
+```{r}
+# ---- plot: heatmap transition matrix ----
+# frac of wt class that transitions
+trans_frac <- as.data.frame(prop.table( table(trans_wt_ko$wt_class, trans_wt_ko$ko_class), margin = 1))
+colnames(trans_frac) <- c("wt_class", "ko_class", "frac")
+trans_frac
+
+# export
+write.csv(
+  trans_frac,
+  file.path(tables_dir, paste0(params$analysis_name, "_WT_KO_seg_transition_fraction.csv")),
+  row.names = TRUE
+)
+
+# plot
+pdf(
+  file.path(
+    figures_dir,
+    paste0(params$analysis_name, "_WT_KO_seg_transition_frac_heatmap.pdf")
+  ),
+  width = 4, height = 4
+)
+#
+#c("#66C2A5FF", "#FC8D62FF", "#8DA0CBFF", "#E78AC3FF", "#A6D854FF", "#FFD92FFF", "#E5C494FF", "#B3B3B3FF")
+pal = workflow_colors(1)
+ggplot(trans_frac, aes(x = ko_class, y = wt_class, fill = frac)) +
+  geom_tile(color = ref_col) +
+  geom_text(
+    aes(label = sprintf("%.1f%%", 100 * frac)),
+    size = 4
+  ) +
+  scale_fill_gradient(
+    low = "white",
+    high = pal,
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "WT -> KO seg transitions",
+    x = "KO class",
+    y = "WT class"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "none"
+  )
+
+dev.off()
+
+```
+
+```{r}
+# ---- plot: trans wt-ko length histogram  ----
+## WT segments that passed reciprocal filter
+wt_trans_idx <- unique(trans_wt_ko$wt_idx)
+wt_trans_seg <- seg_wt[wt_trans_idx]
+
+df_plot <- data.frame(
+  transition = trans_wt_ko$transition,
+  seg_length = width(wt_trans_seg),
+  log10_seg_length = log10(width(wt_trans_seg))
+)
+
+ p <- ggplot(df_plot, aes(x = log10_seg_length, fill = transition)) +
+    geom_histogram(
+      bins = 40,
+      color = "black",
+      alpha = 0.7
+    ) +
+    facet_wrap(~ transition, scales = "free_y") +
+    scale_fill_manual(values = workflow_colors(unique(df_plot$transition))) +
+    labs(
+      x = "log10(segment length, bp)",
+      y = "Frequency",
+      title = "Transition wt->ko Segment Length Distribution"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      legend.position = "none",
+      panel.grid = element_blank()
+    )
+
+  ggsave(
+    filename = file.path(
+      figures_dir,
+      paste0(params$analysis_name, "_seg_trans_length_hist.pdf")
+    ),
+    plot = p,
+    width = 8,
+    height = 6
+  )
+
+```
+
+```{r}
+log_message(
+  paste0(
+    "State architecture: transition stability evaluated (diagonal fraction = ",
+    round(diag_frac, 3),
+    "); transition matrix and segment length histogram plotted"
+  ),
+  logfile
+)
+```
+
+## 4. switch vs stable enrichment: seg_trans based
+Are certain genomic features more likely to undergo architectural switching?
+Which genomic features are structurally unstable?
+Which are resistant to methylome reorganization?
+Is KO specifically disrupting regulatory regions?
+This is region-specific structural instability
+```{r}
+#----compute switch fraction ----
+# extract WT class (left side of arrow)
+trans_annot$wt_class <- sub("->.*", "", trans_annot$group)
+
+# define switching vs stable
+trans_annot$type <- ifelse(
+  sub(".*->", "", trans_annot$group) ==
+  trans_annot$wt_class,
+  "Stable",
+  "Switching"
+)
+
+# collapse by switching/stable
+switch_summary <- trans_annot %>%
+  group_by(wt_class, type, annot, annot_level) %>%
+  summarise(
+    overlap_bp = sum(overlap_bp),
+    total_bp   = sum(total_group_bp),
+    .groups = "drop"
+  )
+# report type count
+tbl <- table(trans_annot$type)
+
+log_message(
+  paste0(
+    "Transition type counts: ",
+    paste(names(tbl), tbl, collapse = " | ")
+  ), logfile)
+
+# enforce type existence
+switch_summary <- switch_summary %>%
+tidyr::complete(
+  wt_class,
+  type = c("Stable", "Switching"),
+  annot,
+  annot_level,
+  fill = list(overlap_bp = 0, total_bp = 1, frac_switch = 0)
+)
+
+# calculate switch frac
+switch_summary$frac_switch <-
+  switch_summary$overlap_bp /
+  switch_summary$total_bp
+
+```
+
+
+```{r}
+# ---- Fisher test per WT class x annotation ----
+# reshape to wide
+switch_wide <- tidyr::pivot_wider(
+  switch_summary,
+  id_cols = c(wt_class, annot, annot_level),
+  names_from = type,
+  values_from = c(overlap_bp, total_bp, frac_switch)
+)
+#  compute enrichment
+switch_wide$enrichment <-
+  (switch_wide$frac_switch_Switching + 1e-9) /
+  (switch_wide$frac_switch_Stable + 1e-9)
+
+switch_wide$log2_enrich <-
+  log2(switch_wide$enrichment)
+
+## filter and set order
+switch_wide <- switch_wide %>%
+    mutate(annot_level = factor(
+    annot_level,
+    levels = c(
+      "TE_all",
+      "TE_class",
+      "LTR_family",
+      "Gene_part",
+      "CpG_class",
+      "Enhancer"
+    ))) %>% 
+   filter(!(annot_level == "LTR_family" & grepl("\\?", annot))) %>% 
+   filter(!is.na(log2_enrich)) %>%
+   mutate(wt_class = factor(wt_class, levels = c("LMR", "PMR", "HMR"))) 
+```
+
+```{r}
+#----Plot switch enrichment FC ----
+p <- ggplot(switch_wide,
+       aes(x = wt_class, y = annot, fill = log2_enrich)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(
+    low = "#8DA0CBFF",
+    mid = "white",
+    high = "#FC8D62FF",
+    midpoint = 0
+  ) +
+  facet_wrap(~ annot_level, scales = "free_y") +
+  labs(
+    title = "Enrichment of annotations in switched class",
+    x = "WT class",
+    y = "Annotation",
+    fill = "log2 Enrichment"
+  ) +
+  theme_minimal(base_size = 11)
+ggsave(
+    filename = file.path(
+      figures_dir,
+      paste0(params$analysis_name, "_seg_switch_annot_enrichment.pdf")
+    ),
+    plot = p,
+    width = 8,
+    height = 6
+  )
+
+```
+
+
+```{r}
+log_message("State architecture: switching/stable class annotation enrichment completed; log2FC plotted", logfile)
+```
+
+
+# PART 3:Differential Methylation Domains (seg_diff based)
+Differential methylation values obtained from calculateDiffMeth were segmented using methSeg to identify contiguous domains of coordinated methylation difference (see part1). These domains represent model-derived regional patterns of differential methylation and were not defined by statistical thresholding.
+
+```{r}
+log_message("Part3: seg_diff based Differential Methylation Domains start ", logfile)
+```
+
+## 1. domain profiling 
+```{r}
+# use the same helper as above: call analyze_segments
+summary_diff_seg <- analyze_segments(seg_diff, "Diff")
+```
+
+```{r}
+log_message("methylation domain: segment properties are summarized and plotted for seg diff ", logfile)
+```
+
+
+## 2.annotation enrichment: seg_diff
+Relative enrichment = (Overlap in hypo domains / total hypo bp) /(Overlap genome-wide / total genome bp)
+```{r}
+#---genome-wide overlap per annotation--
+## total methylome bp (WT)
+genome_bp <- sum(width(seg_wt))
+genome_bp
+
+## genome-wide overlap per annotation
+genome_baseline <- total_annot_bp %>%
+  mutate(genome_frac = overlap_bp / genome_bp)
+
+#----compute relative enrichment----
+## merge genome baseline with with seg_diff
+seg_diff_enrich <- merge(
+  seg_diff_annot,
+  genome_baseline[, c("annot","annot_level","genome_frac")],
+  by = c("annot","annot_level"),
+  all.x = TRUE
+)
+nrow(seg_diff_enrich)
+
+## compute enrichment
+seg_diff_enrich$enrichment <-
+  seg_diff_enrich$frac_bp / seg_diff_enrich$genome_frac
+
+## convert to log2fc 
+seg_diff_enrich$log2_enrich <- log2(seg_diff_enrich$enrichment)
+
+# 0 -> no enrichment
+# +1 -> 2x enriched
+# -1 -> 2x depleted
+
+## filter and set order
+seg_diff_enrich <- seg_diff_enrich %>%
+    mutate(annot_level = factor(
+    annot_level,
+    levels = c(
+      "TE_all",
+      "TE_class",
+      "LTR_family",
+      "Gene_part",
+      "CpG_class",
+      "Enhancer"
+    ))) %>% 
+   filter(!(annot_level == "LTR_family" & grepl("\\?", annot)))
+nrow(seg_diff_enrich)
+
+
+```
+
+```{r}
+#----plot annot enrichment FC ----
+
+p <- ggplot(seg_diff_enrich,
+       aes(x = group, y = annot, fill = log2_enrich)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(
+    low = "#8DA0CBFF",
+    mid = "white",
+    high = "#FC8D62FF",
+    midpoint = 0
+  ) +
+  facet_wrap(~ annot_level, scales = "free_y") +
+  labs(
+    title = "Enrichment of annotations in seg_diff domains",
+    x = "DIFF class",
+    y = "Annotation",
+    fill = "log2 Enrichment"
+  ) +
+  theme_minimal(base_size = 11)
+
+ggsave(
+    filename = file.path(
+      figures_dir,
+      paste0(params$analysis_name, "_seg_diff_annot_enrichment.pdf")
+    ),
+    plot = p,
+    width = 8,
+    height = 6
+  )
+```
+
+```{r}
+log_message("methylation domain: annotation enrichment completed; log2FC plotted ", logfile)
+```
+
+## 3. integration with Part2: Enrichment of Differential Domains in Structural Switches 
+Do coordinated methylation shifts occur preferentially in structurally unstable regions?
+
+```{r}
+##----overlap switch type with diff domains ----
+# Extract WT segments used in transition from seg_wt
+valid_idx <- unique(trans_wt_ko$wt_idx)
+seg_valid <- seg_wt[valid_idx]
+
+# assign switch flag (aligned to trans_wt_ko order)
+seg_valid$switch <- trans_wt_ko$wt_class != trans_wt_ko$ko_class
+
+table(seg_valid$switch, useNA = "ifany")
+
+# Define Diff Domains (Hyper + Hypo Combined)
+diff_domains <- seg_diff[seg_diff$seg_class != "Neutral"]
+
+
+# Overlap WT Segments with Diff Domains
+
+hits <- findOverlaps(seg_valid, diff_domains)
+
+# Set overlap threshold
+olap <- pintersect(
+  seg_valid[queryHits(hits)],
+  diff_domains[subjectHits(hits)]
+)
+
+olap_bp <- tapply(
+  width(olap),
+  queryHits(hits),
+  sum
+)
+
+
+##----fisher's test----
+# mark segments that overlap diff domains
+# seg_valid$has_diff <- FALSE
+# seg_valid$has_diff[unique(queryHits(hits))] <- TRUE
+
+seg_valid$has_diff <- FALSE
+seg_valid[as.integer(names(olap_bp))]$has_diff <-
+  (olap_bp / width(seg_valid[as.integer(names(olap_bp))])) >= 0.5 # at least >50% overlap 
+
+# build 2x2 table 
+tab <- table(
+  Switch = seg_valid$switch,
+  DiffDomain = seg_valid$has_diff
+)
+
+tab
+
+# fisher test
+if (ncol(tab) < 2 || nrow(tab) < 2) {
+    log_message(
+    "methylation domain: diff domain overlap switch type; no valid Fisher contrast (all segments overlap diff domains)",
+    logfile
+  )
+  fisher_result <- NULL
+  fisher_p <- NA
+} else {
+  fisher_result <- fisher.test(tab)
+  fisher_p <- fisher_result$p.value
+}
+
+
+# row-wise proportions
+prop_df <- prop.table(tab, margin = 1)
+
+col_type <- c("Stable", "Switch")
+pal <- workflow_colors(col_type)
+
+# If TRUE column missing, create zeros
+if (!"TRUE" %in% colnames(prop_df)) {
+  vals <- rep(0, nrow(prop_df))
+} else {
+  vals <- prop_df[, "TRUE"]
+}
+
+pdf(file.path(figures_dir,
+              paste0(params$analysis_name,
+                     "_seg_diff_switch_overlap.pdf")),
+    width = 8, height = 6)
+
+plot(
+  x = c(1, 2),
+  y = vals,
+  col = pal,
+  pch = 16,
+  xaxt = "n",
+  xlab = "",
+  ylab = "Proportion overlapping diff domain",
+  xlim = c(0.8, 2.2),
+  ylim = c(0, max(vals, 0.05)),   # auto-scale but avoid zero-range
+  main = if (is.na(fisher_p)) {
+    "Differential domain overlap in stable vs switch segments\n(No valid Fisher contrast)"
+  } else {
+    paste0(
+      "Differential domain overlap in stable vs switch segments\n",
+      "(Fisher's test p = ", signif(fisher_p, 3), ")"
+    )
+  }
+)
+
+axis(1, at = c(1, 2), labels = c("Stable", "Switch"))
+dev.off()
+
+
+# Possile followup analysis if fish test shows difference
+# Do hyper-diff domains overlap KO-specific HMR? Association Between Structural State and Differential Direction
+# Are structural switches associated with strong diff domains? Magnitude of Differential Signal in Switch vs Stable Regions
+
+```
+
+```{r}
+log_message("methylation domain: diff domain overlap switch type; fish's test plotted ", logfile)
+```
+
+
+
+# Logging
+```{r logging, include=FALSE}
+# 1. Record session environment
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(logs_dir, "sessionInfo_workflow4.txt")
+)
+
+# 2. Record user parameters (immutable inputs)
+yaml::write_yaml(
+  as.list(params),
+  file.path(logs_dir, "workflow4_params.yaml")
+)
+
+# 3. Record workflow completion & outputs
+log_message("Workflow 4 completed successfully", logfile)
+
+output_paths <- list(
+  Tables  = tables_dir,
+  Figures = figures_dir,
+  DB      = db_dir,
+  RDS     = rds_workflow
+)
+
+for (nm in names(output_paths)) {
+  log_message(
+    paste(nm, "saved to:", output_paths[[nm]]),
+    logfile
+  )
+}
+
+# 4. Concise console feedback
+log_message("========== Workflow 4 completed successfully========== ", logfile)
+message("Workflow finished successfully.")
+message("Tables: ", tables_dir)
+
+```
+
+
+This suggests:
+Architecture change is not random and not symmetric.
+It is:
+Targeted to regulatory elements embedded in HMR
+Not affecting TE blocks
+Not destabilizing LMR enhancer regions
+
+
+Help understand the above 2 plots
+Layer 1 - Architecture
+Where domains are positioned.
+Layer 2 - Redistribution
+Where annotation resides across architecture.
+Layer 3 - Instability targeting
+Where methylation change occurs.
+
+e.g LTR family
+Step 1 - KO architecture shifts LTR into HMR
+LTR becomes more concentrated in HMR.
+Step 2 - Within HMR, certain LTR regions lose methylation
+Those regions become Hypo domains.
+So:
+LTR is concentrated in HMR (redistribution), But methylation loss occurs preferentially at LTR inside HMR
+This pattern suggests:
+KO reorganizes architecture, placing LTR inside HMR domains, but those LTR regions become focal points of demethylation.

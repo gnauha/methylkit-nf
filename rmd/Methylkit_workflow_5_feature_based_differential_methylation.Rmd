@@ -1,0 +1,787 @@
+---
+title: "Methylkit_workflow_5_feature_based_differential_methylation.Rmd"
+author: "Yan"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    
+params:
+  workflow_name: "Methylkit_workflow_5_feature_based_differential_methylation"
+  
+  #nextflow params
+  analysis_name: NULL
+  result_dir: NULL
+  pipeline_dir: NULL
+  input_dir: NULL
+  ref_dir: NULL
+  
+  #nf input
+  workflow1_dir: NULL
+  wf4_report: NULL
+  
+  #project
+  treatment: NULL
+  comparison_mode: NULL
+
+  
+---
+
+# config
+```{r}
+#load config for nextflow run
+source(file.path(params$pipeline_dir, "setup_nf.R"))
+
+#resolve wf1 output path
+workflow1_dir <- params$workflow1_dir
+rds_workflow1 <- file.path(workflow1_dir, "rds")
+
+#load configs for interative run
+#source("setup_interative.R") 
+
+if (!is.null(params$comparison_mode) && params$comparison_mode == "multigroup") {
+  comparisons <- list(
+    WT_vs_matKO   = c("WT", "matKO"),
+    WT_vs_mzKO    = c("WT", "mzKO"),
+    matKO_vs_mzKO = c("matKO", "mzKO")
+  )
+} else {
+  comparisons <- NULL
+}
+
+```
+
+
+
+```{r}
+#log setup
+logfile <- file.path(logs_dir, "workflow5.log")
+log_message("========== Workflow5 started ==========", logfile)
+
+#stop message function
+fatal <- function(msg, logfile) {
+  log_message(msg, logfile)
+  stop(msg, call. = FALSE)
+}
+```
+
+
+# Load meth data
+```{r}
+##----load CpG methylBaseDB from Workflow 1----
+meth <- readRDS(file.path(rds_workflow1,paste0(params$analysis_name, "_SDfiltered.rds")))
+log_message(
+  "feature dm: CpG methylBaseDB from Workflow 1 is loaded",
+  logfile
+)
+
+# verify seqlevels 
+chr_names <- if (inherits(meth, "methylBaseDB")) {
+  sort(Rsamtools::seqnamesTabix(Rsamtools::TabixFile(meth@dbpath)))
+} else {
+  sort(unique(as.character(meth@.Data[[1]])))
+}
+log_message(paste0("feature dm: chr in meth: ", paste(chr_names, collapse=",")), logfile)
+
+# multigroup guard
+if (!is.null(params$comparison_mode) && params$comparison_mode == "multigroup") {
+  samplesheet <- read_csv(
+    file.path(workflow1_dir, "tables",
+              list.files(file.path(workflow1_dir, "tables"),
+                         pattern = "samplesheet_checked.*\\.csv")[1]),
+    show_col_types = FALSE)
+  log_message("WF5: samplesheet loaded for multigroup subsetting", logfile)
+}
+
+```
+
+
+# Define features
+gene: promoter, gene body
+cpg: CGI-CGI shore-shelves-opensea
+TE class
+LTR subfamily
+enhancer
+
+## load references 
+```{r}
+## ---- load universe refs with helper----
+source(file.path(params$pipeline_dir, "helpers", "load_reference_mm10.R"))
+ref <- load_reference_mm10(params$ref_dir)
+
+gene_parts  <- ref$gene_parts
+promoter_gr <- gene_parts[["promoters"]]
+
+
+te_gr       <- ref$te_gr
+ltr_gr      <- ref$ltr_gr
+cpg_gr      <- ref$cpg_gr
+enhancer_gr <- ref$enhancer_gr
+
+## ----load gene body from txdb----
+txdb <- loadDb(file.path(params$ref_dir, "UCSC/Txdb_mm10_refGene.sqlite"))
+gene_body_gr <- genes(txdb)
+# keep autosomes only
+autosomes <- paste0("chr", 1:19)
+gene_body_gr <- keepSeqlevels(
+  gene_body_gr,
+  intersect(seqlevels(gene_body_gr), autosomes),
+  pruning.mode = "coarse"
+)
+```
+
+## create feature registry 
+- to add a new feature later: e.g. add feature_list$enhancers <- enhancer_gr to feature_list
+```{r}
+#---- build GRangeList for each feature ----
+
+# gene 
+gene_features <- GRangesList( promoter  = promoter_gr, gene_body = gene_body_gr)
+
+# cpg
+cpg_features <- split(cpg_gr, cpg_gr$class)
+
+## drop open sea: millions of scattered CpGs make regionCounts() slow
+## and open sea is not a discrete regulatory feature
+opensea_idx <- grepl("open.?sea", names(cpg_features), ignore.case = TRUE)
+
+if (any(opensea_idx)) {
+  log_message(
+    paste("Dropping open sea from CpG features:", sum(opensea_idx)),
+    logfile
+  )
+  cpg_features <- cpg_features[!opensea_idx]
+}
+
+# te
+te_class_features <- split(te_gr, te_gr$repClass)
+
+# ltr subfamily
+source(file.path(params$pipeline_dir, "helpers", "make_ltr_subfamily_features.R"))
+ltr_subfamily_features <- make_ltr_subfamily_features(ltr_gr)
+
+
+#----create feature registry----
+feature_list <- list(
+  gene = gene_features,
+  cpg = cpg_features,
+  te_class = te_class_features,
+  ltr_family = ltr_subfamily_features,
+  enhancer = enhancer_gr
+)
+
+
+# sanity check 
+sapply(feature_list, class)  # class
+sapply(feature_list, length) # overview
+
+for (feature_name in names(feature_list)) {
+  log_message(paste0("feature dm: feature registered-", feature_name), logfile)
+}
+
+#----normalize feature gr seqlevel----
+
+valid_chr <- c(as.character(1:19), "X", "Y")
+
+feature_list <- lapply(feature_list, function(x) {
+
+  if (inherits(x, "GRanges")) {
+
+    seqlevelsStyle(x) <- "NCBI"
+
+    keepSeqlevels(
+      x,
+      intersect(seqlevels(x), valid_chr),
+      pruning.mode = "coarse"
+    )
+
+  } else {
+
+    endoapply(x, function(gr) {
+
+      seqlevelsStyle(gr) <- "NCBI"
+
+      keepSeqlevels(
+        gr,
+        intersect(seqlevels(gr), valid_chr),
+        pruning.mode = "coarse"
+      )
+
+    })
+
+  }
+
+})
+
+
+#----clean feature gr----
+clean_gr <- function(gr) {
+  gr <- unname(gr)     # remove names (needed for regioncount())
+  gr <- unique(gr)     # remove duplicated ranges if present
+  gr
+}
+
+feature_list <- lapply(feature_list, function(x) {
+
+  if (inherits(x, "GRanges")) {
+
+    clean_gr(x)
+
+  } else {
+
+    endoapply(x, clean_gr)
+
+  }
+
+})
+```
+
+
+```{r}
+#----helper:t test per region ----
+region_test <- function(mat, geno, control, treat) {
+
+  apply(mat, 1, function(x) {
+
+    ctrl <- x[geno == control]
+    trt  <- x[geno == treat]
+
+    if (length(ctrl) < 2 || length(trt) < 2)
+      return(NA_real_)
+
+    v_ctrl <- var(ctrl, na.rm = TRUE)
+    v_trt  <- var(trt,  na.rm = TRUE)
+    
+    if (is.na(v_ctrl) || is.na(v_trt))
+      return(NA_real_)
+    
+    if (v_ctrl == 0 && v_trt == 0)
+      return(1)
+    
+   # t.test(ctrl, trt)$p.value
+   tryCatch(
+    t.test(ctrl, trt)$p.value,
+    error = function(e) NA_real_
+   )
+  })
+
+}
+
+```
+
+# comparison function: calculate, compare, plot and export
+```{r}
+
+run_wf5_comparison <- function(meth_comp, comp_name, wt_label, ko_label, feature_list) {
+
+  log_message(paste("WF5: running comparison:", comp_name), logfile)
+
+  # ============================================================
+  # SECTION 1: Region-level methylation calculation
+  # map meth CpG data to each feature
+  # quantify coverage-weighted methylation at region level
+  # ============================================================
+
+  #----get regional counts per feature----
+  feature_region_counts <- lapply(feature_list, function(feature_obj) {
+    if (inherits(feature_obj, "GRanges")) {
+      regionCounts(meth_comp, regions = feature_obj)
+    } else if (inherits(feature_obj, "GRangesList")) {
+      lapply(feature_obj, function(gr) regionCounts(meth_comp, regions = gr))
+    } else {
+      fatal("Unsupported feature object", logfile)
+    }
+  })
+  log_message("feature dm: feature region count is completed", logfile)
+
+  #----get percent meth score per sample----
+  feature_meth_by_sample <- lapply(feature_region_counts, function(x) {
+  if (inherits(x, "methylBase") || inherits(x, "methylBaseDB")) {
+    percMethylation(x)
+  } else if (is.list(x)) {
+    lapply(x, function(obj) percMethylation(obj))
+  } else {
+    percMethylation(x)
+  }
+  })
+  #----create sample metadata----
+  sample_info <- data.frame(
+    sample   = colnames(percMethylation(meth_comp)),
+    genotype = ifelse(meth_comp@treatment == 0, wt_label, ko_label)
+  )
+  treat   <- ko_label
+  control <- wt_label
+
+  log_message("feature dm: regional meth calculation is completed", logfile)
+
+  # ============================================================
+  # SECTION 2: Region-level differential methylation
+  # t-test per region comparing WT vs KO replicates
+  # ============================================================
+
+  feature_region_pvals <- lapply(feature_meth_by_sample, function(x) {
+    if (is.matrix(x)) region_test(x, sample_info$genotype, control, treat)
+    else lapply(x, function(mat) region_test(mat, sample_info$genotype, control, treat))
+  })
+
+  feature_region_qvals <- lapply(feature_region_pvals, function(x) {
+    if (is.numeric(x)) p.adjust(x, "BH")
+    else lapply(x, function(p) p.adjust(p, "BH"))
+  })
+
+  # sanity check
+  str(feature_region_pvals, max.level = 2)
+  range(unlist(feature_region_pvals), na.rm = TRUE)
+  mean(is.na(unlist(feature_region_pvals)))
+
+  log_message("feature dm: region level meth comparison by t.test is done", logfile)
+
+  # ============================================================
+  # SECTION 3: Feature-class methylation distribution
+  # mean meth per genotype per region -> wilcox per feature class
+  # ============================================================
+
+  #----mean meth per feature----
+  feature_means <- lapply(feature_meth_by_sample, function(x) {
+    if (is.matrix(x)) {
+      data.frame(
+        WT = rowMeans(x[, sample_info$genotype == control, drop = FALSE], na.rm = TRUE),
+        KO = rowMeans(x[, sample_info$genotype == treat,   drop = FALSE], na.rm = TRUE)
+      )
+    } else {
+      lapply(x, function(mat) {
+        data.frame(
+          WT = rowMeans(mat[, sample_info$genotype == control, drop = FALSE], na.rm = TRUE),
+          KO = rowMeans(mat[, sample_info$genotype == treat,   drop = FALSE], na.rm = TRUE)
+        )
+      })
+    }
+  })
+
+  #----stats (wilcox.test) per feature class----
+  safe_wilcox <- function(ko, wt) {
+   ko_valid <- ko[!is.na(ko) & !is.na(wt)]
+   wt_valid <- wt[!is.na(ko) & !is.na(wt)]
+  if (length(ko_valid) < 3) return(NA_real_)
+   wilcox.test(ko_valid, wt_valid, paired = TRUE)$p.value
+  }
+
+  feature_class_stats <- lapply(feature_means, function(x) {
+   if (is.data.frame(x)) safe_wilcox(x$KO, x$WT)
+  else sapply(x, function(df) safe_wilcox(df$KO, df$WT)) 
+  }) 
+  #----effect sizes (median diff) per feature class----
+  feature_class_effect <- lapply(feature_means, function(x) {
+    if (is.data.frame(x)) median(x$KO - x$WT, na.rm = TRUE)
+    else sapply(x, function(df) median(df$KO - df$WT, na.rm = TRUE))
+  })
+
+  #----summarize feature class stats----
+  feature_class_stats_summary <- list()
+  for (nm in names(feature_class_stats)) {
+    pvals     <- feature_class_stats[[nm]]
+    effect    <- feature_class_effect[[nm]]
+    means     <- feature_means[[nm]]
+    n_regions <- if (is.data.frame(means)) { r <- nrow(means); names(r) <- nm; r
+                 } else sapply(means, nrow)
+    if (is.null(names(pvals))) {
+      names(pvals) <- nm; names(effect) <- nm; names(n_regions) <- nm
+    }
+    feature_class_stats_summary[[nm]] <- data.frame(
+      feature_class = names(pvals),
+      n_regions     = as.numeric(n_regions),
+      delta_median  = effect,
+      p_value       = pvals,
+      row.names     = NULL
+    )
+  }
+  for (nm in names(feature_class_stats_summary)) {
+    feature_class_stats_summary[[nm]]$q_value <-
+      p.adjust(feature_class_stats_summary[[nm]]$p_value, method = "BH")
+  }
+
+  # sanity check
+  lapply(feature_means, function(x) {
+    if (is.data.frame(x)) range(unlist(x), na.rm = TRUE)
+    else lapply(x, function(df) range(unlist(df), na.rm = TRUE))
+  })
+  lapply(feature_class_stats, function(x) range(x, na.rm = TRUE))
+  lapply(feature_class_stats_summary, function(df) {
+    list(delta_range = range(df$delta_median, na.rm = TRUE),
+         q_range     = range(df$q_value,      na.rm = TRUE))
+  })
+
+  log_message("feature dm: feature class level meth comparison by wilcox.test is done", logfile)
+
+  # ============================================================
+  # SECTION 4: Sample-level differential methylation
+  # one mean meth value per sample per feature class
+  # ============================================================
+
+  #----build sample-level feature means----
+  feature_sample_means <- do.call(rbind, lapply(names(feature_meth_by_sample), function(group_nm) {
+    x <- feature_meth_by_sample[[group_nm]]
+    if (is.matrix(x)) {
+      data.frame(
+        feature_group = group_nm, feature_class = group_nm,
+        sample        = colnames(x), genotype = sample_info$genotype,
+        mean_meth     = colMeans(x, na.rm = TRUE)
+      )
+    } else {
+      do.call(rbind, lapply(names(x), function(class_nm) {
+        mat <- x[[class_nm]]
+        data.frame(
+          feature_group = group_nm, feature_class = class_nm,
+          sample        = colnames(mat), genotype = sample_info$genotype,
+          mean_meth     = colMeans(mat, na.rm = TRUE)
+        )
+      }))
+    }
+  }))
+
+  #----sample-level statistics----
+  feature_sample_stats <- feature_sample_means %>%
+    dplyr::group_by(feature_group, feature_class) %>%
+    dplyr::summarise(
+      n_WT       = sum(genotype == control),
+      n_KO       = sum(genotype == treat),
+      WT_mean    = mean(mean_meth[genotype == control], na.rm = TRUE),
+      KO_mean    = mean(mean_meth[genotype == treat],   na.rm = TRUE),
+      delta_mean = KO_mean - WT_mean,
+      p_value = tryCatch(wilcox.test(mean_meth ~ genotype)$p.value, error = function(e) NA_real_),
+      .groups    = "drop"
+    ) %>%
+    dplyr::mutate(q_value = p.adjust(p_value, method = "BH"))
+
+  # sanity check
+  range(feature_sample_means$mean_meth, na.rm = TRUE)
+  table(feature_sample_means$genotype)
+
+  log_message("feature dm: sample-level differential methylation analysis completed", logfile)
+
+  # ============================================================
+  # SECTION 5: Export tables
+  # ============================================================
+
+  #----region-level: all meth per sample + mean + delta----
+  feature_all_df <- do.call(rbind, lapply(names(feature_meth_by_sample), function(nm) {
+    x_sample <- feature_meth_by_sample[[nm]]
+    x_mean   <- feature_means[[nm]]
+    rc       <- feature_region_counts[[nm]]
+    if (is.matrix(x_sample)) {
+      df <- as.data.frame(x_sample)
+      df$WT <- x_mean$WT; df$KO <- x_mean$KO; df$delta <- x_mean$KO - x_mean$WT
+      rc_df <- getData(rc)
+      df$chr <- rc_df$chr; df$start <- rc_df$start
+      df$end <- rc_df$end; df$strand <- rc_df$strand
+      df$feature_class <- nm; df$feature_group <- nm
+      df$region_id <- paste0(nm, "_", seq_len(nrow(df)))
+      df
+    } else {
+      do.call(rbind, lapply(names(x_sample), function(subnm) {
+        mat <- x_sample[[subnm]]; mean <- x_mean[[subnm]]; rc_sub <- rc[[subnm]]
+        tmp <- as.data.frame(mat)
+        tmp$WT <- mean$WT; tmp$KO <- mean$KO; tmp$delta <- mean$KO - mean$WT
+        rc_df <- getData(rc_sub)
+        tmp$chr <- rc_df$chr; tmp$start <- rc_df$start
+        tmp$end <- rc_df$end; tmp$strand <- rc_df$strand
+        tmp$feature_class <- subnm; tmp$feature_group <- nm
+        tmp$region_id <- paste0(nm, "_", subnm, "_", seq_len(nrow(tmp)))
+        tmp
+      }))
+    }
+  }))
+
+  feature_all_df <- feature_all_df %>%
+    dplyr::mutate(coord_id = paste(chr, start, end, sep = ":")) %>%
+    dplyr::select(region_id, coord_id, dplyr::everything())
+  feature_all_df$p_value <- unlist(feature_region_pvals)
+  feature_all_df$q_value <- unlist(feature_region_qvals)
+
+  write.csv(feature_all_df,
+    gzfile(file.path(tables_dir,
+      paste0(params$analysis_name, "_", comp_name, "_feature_region_meth_all.csv.gz"))),
+    row.names = FALSE)
+  saveRDS(feature_all_df,
+    file.path(rds_workflow,
+      paste0(params$analysis_name, "_", comp_name, "_feature_region_meth_all.rds")))
+  log_message("feature dm: region level meth all .csv.gz and .rds saved", logfile)
+
+  #----region-level: significance summary----
+  region_sig_summary <- feature_all_df %>%
+    dplyr::group_by(feature_group, feature_class) %>%
+    dplyr::summarise(
+      n_regions    = dplyr::n(),
+      median_delta = median(delta, na.rm = TRUE),
+      n_sig_qval   = sum(q_value < 0.05, na.rm = TRUE),
+      .groups      = "drop"
+    )
+  write.csv(region_sig_summary,
+    file.path(tables_dir,
+      paste0(params$analysis_name, "_", comp_name, "_feature_region_sig_summary.csv")),
+    row.names = FALSE)
+  log_message("feature dm: region level sig sum .csv saved", logfile)
+
+  #----feature-class level: distribution summary----
+  feature_class_stats_summary_df <- do.call(rbind, lapply(names(feature_class_stats_summary), function(nm) {
+    df <- feature_class_stats_summary[[nm]]; df$feature_group <- nm; df
+  }))
+  write.csv(feature_class_stats_summary_df,
+    file.path(tables_dir,
+      paste0(params$analysis_name, "_", comp_name, "_feature_class_distribution_summary.csv")),
+    row.names = FALSE)
+  log_message("feature dm: feature class level distribution sum .csv saved", logfile)
+
+  #----sample-level----
+  saveRDS(feature_sample_means,
+    file.path(rds_workflow,
+      paste0(params$analysis_name, "_", comp_name, "_sample_level_feature_means.rds")))
+  write.csv(feature_sample_means,
+    gzfile(file.path(tables_dir,
+      paste0(params$analysis_name, "_", comp_name, "_sample_level_feature_means.csv.gz"))),
+    row.names = FALSE)
+  write.csv(feature_sample_stats,
+    file.path(tables_dir,
+      paste0(params$analysis_name, "_", comp_name, "_sample_level_feature_class_summary.csv")),
+    row.names = FALSE)
+  log_message("feature dm: sample-level feature class summary .csv saved", logfile)
+
+  # ============================================================
+  # SECTION 6: Visualization
+  # ============================================================
+
+  #----color registry----
+  group_levels <- names(feature_class_stats_summary)
+  group_cols   <- workflow_colors(group_levels); names(group_cols) <- group_levels
+  class_levels <- unlist(lapply(feature_class_stats_summary, function(x) x$feature))
+  class_cols   <- workflow_colors(class_levels); names(class_cols) <- class_levels
+  geno_levels  <- unique(sample_info$genotype)
+  geno_cols    <- workflow_colors(geno_levels);  names(geno_cols)  <- geno_levels
+
+  #----QC: region-level meth distribution, boxplot----
+  box_df_long <- feature_all_df %>%
+    tidyr::pivot_longer(cols = all_of(sample_info$sample),
+                        names_to = "sample", values_to = "methylation") %>%
+    dplyr::left_join(sample_info, by = "sample")
+  box_df_long$genotype <- factor(box_df_long$genotype, levels = c(wt_label, ko_label))
+
+  #debug
+  log_message(paste("box_df_long genotype levels:", paste(levels(box_df_long$genotype), collapse=", ")), logfile)
+  log_message(paste("box_df_long genotype table:", paste(names(table(box_df_long$genotype)), table(box_df_long$genotype), collapse=", ")), logfile)
+  log_message(paste("box_df_long nrow:", nrow(box_df_long)), logfile)
+  log_message(paste("box_df_long NA methylation:", sum(is.na(box_df_long$methylation))), logfile)
+  ## temp fix
+  box_df_long <- droplevels(box_df_long)
+ 
+  sample_order <- sample_info %>%
+  dplyr::mutate(genotype = factor(genotype, levels = c(wt_label, ko_label))) %>%
+  dplyr::arrange(genotype, sample) %>%
+  dplyr::pull(sample)
+  box_df_long$sample <- factor(box_df_long$sample, levels = sample_order)
+
+  plots_box <- lapply(group_levels, function(nm) {
+    df <- box_df_long[box_df_long$feature_group == nm, ]
+    ggplot(df, aes(x = sample, y = methylation, fill = genotype)) +
+      geom_boxplot(outlier.size = 0.3) +
+      scale_fill_manual(values = geno_cols) +
+      facet_wrap(~feature_class, scales = "free_y") +
+      labs(title = paste("region-level: methylation distribution,", nm, "|", comp_name),
+           x = "Sample", y = "% methylation", fill = "Genotype") +
+      theme_minimal() +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  })
+  names(plots_box) <- group_levels
+  for (nm in names(plots_box)) {
+    ggsave(filename = file.path(figures_dir,
+             paste0(params$analysis_name, "_", comp_name, "_meth_distribution_box_", nm, ".pdf")),
+           plot = plots_box[[nm]], width = 8, height = 6)
+    ggsave(filename = file.path(figures_dir,
+             paste0(params$analysis_name, "_", comp_name, "_meth_distribution_box_", nm, ".png")),
+           plot = plots_box[[nm]], width = 8, height = 6, dpi = 300)
+  }
+
+  #----QC: region-level effect size distribution, histogram----
+  plots_hist <- lapply(group_levels, function(nm) {
+    df <- feature_all_df[feature_all_df$feature_group == nm, ]
+    ggplot(df, aes(x = delta)) +
+      geom_histogram(bins = 60, fill = group_cols[[nm]], alpha = 0.8) +
+      geom_vline(xintercept = 0, linetype = "dashed") +
+      facet_wrap(~feature_class, scales = "free_y") +
+      coord_cartesian(xlim = c(-100, 100)) +
+      theme_minimal() +
+      labs(title = paste("Region-level: effect size distribution,", nm, "|", comp_name),
+           x = "delta methylation (KO > WT)", y = "Number of regions")
+  })
+  names(plots_hist) <- group_levels
+  for (nm in names(plots_hist)) {
+    ggsave(filename = file.path(figures_dir,
+             paste0(params$analysis_name, "_", comp_name, "_delta_meth_hist_", nm, ".pdf")),
+           plot = plots_hist[[nm]], width = 8, height = 6)
+  }
+
+  #----QC: region-level p-value distribution, histogram----
+  p <- ggplot(data.frame(p = unlist(feature_region_pvals)), aes(x = p)) +
+    geom_histogram(bins = 50, fill = ref_col, color = "white") +
+    theme_minimal() +
+    labs(title = paste("Region-level: p-value distribution (t.test) |", comp_name),
+         x = "p-value", y = "Number of regions")
+  ggsave(filename = file.path(figures_dir,
+           paste0(params$analysis_name, "_", comp_name, "_region_level_pval_distribution_hist.pdf")),
+         plot = p, width = 8, height = 6)
+
+  log_message("feature dm: QC, meth distribution boxplot | delta meth hist | pval hist, exported", logfile)
+
+  #----biological: region-level mean meth comparison, scatter----
+  scatter_df <- feature_all_df %>%
+    dplyr::select(WT, KO, feature_class, feature_group)
+  plots_scatter <- lapply(group_levels, function(nm) {
+    df <- scatter_df[scatter_df$feature_group == nm, ]
+  ggplot(df, aes(x = WT, y = KO)) +
+      geom_point(size = 0.3, alpha = 0.15, color = group_cols[nm]) +
+      geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+      facet_wrap(~feature_class) +
+      labs(title = paste("Region-level: mean meth comparison,", nm, "|", comp_name),
+           x = paste0(wt_label, " methylation (%)"),
+           y = paste0(ko_label, " methylation (%)")) +
+      coord_equal(xlim = c(0,100), ylim = c(0,100)) +
+      theme_minimal()
+  })
+  names(plots_scatter) <- group_levels
+  for (nm in names(plots_scatter)) {
+    ggsave(filename = file.path(figures_dir,
+             paste0(params$analysis_name, "_", comp_name, "_meth_scatter_", nm, ".pdf")),
+           plot = plots_scatter[[nm]], width = 8, height = 6)
+    ggsave(filename = file.path(figures_dir,
+             paste0(params$analysis_name, "_", comp_name, "_meth_scatter_", nm, ".png")),
+           plot = plots_scatter[[nm]], width = 8, height = 6, dpi = 300)
+  }
+  log_message("feature dm: region level meth scatter exported", logfile)
+
+  #----biological: feature-class effect size vs variability----
+  feature_variability_df <- feature_all_df %>%
+    dplyr::mutate(delta = KO - WT) %>%
+    dplyr::group_by(feature_group, feature_class) %>%
+    dplyr::summarise(
+      delta_median = median(delta, na.rm = TRUE),
+      IQR          = IQR(delta, na.rm = TRUE),
+      .groups      = "drop"
+    )
+  p <- ggplot(feature_variability_df,
+         aes(x = delta_median, y = IQR, color = feature_group, label = feature_class)) +
+    geom_point(size = 3) + geom_text_repel(size = 3) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    scale_color_manual(values = group_cols) +
+    labs(title = paste("Feature-class level: effect size vs variability |", comp_name),
+         x = "Median delta methylation (KO - WT)",
+         y = "Interquartile Range (IQR)", color = "Feature group") +
+    theme_minimal()
+  ggsave(filename = file.path(figures_dir,
+           paste0(params$analysis_name, "_", comp_name, "_feature_class_deltameth_vs_variability.pdf")),
+         plot = p, width = 8, height = 6)
+
+  #----biological: feature-class effect size barplot----
+  feature_shift_df <- do.call(rbind, lapply(names(feature_class_stats_summary), function(nm) {
+    df <- feature_class_stats_summary[[nm]]; df$feature_group <- nm; df
+  }))
+  p <- ggplot(feature_shift_df,
+         aes(x = reorder(feature_class, delta_median), y = delta_median, fill = feature_group)) +
+    geom_col() +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    scale_fill_manual(values = group_cols) +
+    facet_wrap(~feature_group, scales = "free_x") +
+    labs(title = paste("Feature-class level: effect size |", comp_name),
+         x = "Feature class", y = "Median delta methylation (KO - WT)") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+  ggsave(filename = file.path(figures_dir,
+           paste0(params$analysis_name, "_", comp_name, "_feature_class_deltameth_bar.pdf")),
+         plot = p, width = 8, height = 6)
+
+  log_message("feature dm: feature class level, delta meth variability | barplot, exported", logfile)
+
+  #----biological: sample-level feature methylation jitter----
+  feature_sample_means$genotype <- factor(feature_sample_means$genotype, levels = c(control, treat))
+
+  for (grp in unique(feature_sample_means$feature_group)) {
+    plot_df <- feature_sample_means %>% dplyr::filter(feature_group == grp)
+    p <- ggplot(plot_df, aes(x = genotype, y = mean_meth, color = genotype)) +
+      geom_jitter(width = 0.08, size = 3, alpha = 0.9) +
+      stat_summary(fun = mean, geom = "crossbar", width = 0.4,
+                   color = "black", linewidth = 0.5) +
+      scale_color_manual(values = geno_cols) +
+      facet_wrap(~feature_class) +
+      coord_cartesian(ylim = c(0, 100)) +
+      labs(title = paste("Sample-level methylation:", grp, "|", comp_name),
+           subtitle = "Each point represents one biological replicate",
+           x = "Genotype", y = "Mean methylation (%)") +
+      theme_minimal() +
+      theme(legend.position = "none", strip.text = element_text(face = "bold"))
+    ggsave(filename = file.path(figures_dir,
+             paste0(params$analysis_name, "_", comp_name, "_", grp, "_sample_level_feature_meth_gitter.pdf")),
+           plot = p, width = 10, height = 6)
+  }
+  log_message("feature dm: sample-level feature methylation plot exported", logfile)
+
+  log_message(paste("WF5: comparison", comp_name, "completed"), logfile)
+
+} # end run_wf5_comparison
+```
+
+
+# call 
+```{r}
+# run per comparison
+if (!is.null(comparisons)) {
+  for (comp_name in names(comparisons)) {
+    groups    <- comparisons[[comp_name]]
+    wt_label  <- groups[1]
+    ko_label  <- groups[2]
+    sel_ids   <- samplesheet$sample[samplesheet$genotype %in% groups]
+    trt_vec   <- as.numeric(samplesheet$genotype[samplesheet$sample %in% sel_ids] == ko_label)
+    meth_comp <- reorganize(meth, sample.ids = sel_ids, treatment = trt_vec)
+    log_message(paste("WF5: subsetted meth to", wt_label, "vs", ko_label), logfile)
+    run_wf5_comparison(meth_comp, comp_name, wt_label, ko_label, feature_list)
+  }
+} else {
+  run_wf5_comparison(meth, params$treatment, "WT", params$treatment, feature_list)
+}
+```
+
+# Logging
+```{r logging, include=FALSE}
+# 1. Record session environment
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(logs_dir, "sessionInfo_workflow5.txt")
+)
+
+# 2. Record user parameters (immutable inputs)
+yaml::write_yaml(
+  as.list(params),
+  file.path(logs_dir, "workflow5_params.yaml")
+)
+
+# 3. Record workflow completion & outputs
+log_message("Workflow 5 completed successfully", logfile)
+
+output_paths <- list(
+  Tables  = tables_dir,
+  Figures = figures_dir,
+  DB      = db_dir,
+  RDS     = rds_workflow
+)
+
+for (nm in names(output_paths)) {
+  log_message(
+    paste(nm, "saved to:", output_paths[[nm]]),
+    logfile
+  )
+}
+
+# 4. Concise console feedback
+log_message("========== Workflow 5 completed successfully ==========", logfile)
+message("Workflow finished successfully.")
+message("Tables: ", tables_dir)
+
+```

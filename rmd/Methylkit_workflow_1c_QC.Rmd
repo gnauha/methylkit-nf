@@ -1,0 +1,638 @@
+---
+title: 'Methylkit_workflow_1c_QC'
+author: "Yan"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    
+params:
+  workflow_name: "Methylkit_workflow_1_data_preparation_and_QC"
+  
+  #nextflow params
+  analysis_name: NULL
+  result_dir: NULL
+  pipeline_dir: NULL
+  input_dir: NULL
+  ref_dir: NULL
+  samplesheet: NULL
+  
+  #project
+  cov_group: NULL
+  treatment: NULL
+  subset_exp: NULL
+  genes_to_keep: NULL
+  sample_type: NULL
+  comparison_mode: NULL 
+  
+  #wf1 specific
+  min_cov: NULL
+  min_per_group: NULL
+  override_lo_count: NULL  
+  workflow1_dir: NULL
+
+---
+
+# config 
+```{r}
+#load config for nf fun
+source(file.path(params$pipeline_dir, "setup_nf.R"))
+
+#resolve param
+min_per_group <- as.integer(params$min_per_group)
+
+#for interative run
+#source("setup_interative.R")
+```
+
+
+```{r}
+logfile <- file.path(logs_dir, "workflow1c.log")
+log_message("========== Workflow 1c started ==========", logfile)
+
+#stop message function
+fatal <- function(msg, logfile) {
+  log_message(msg, logfile)
+  stop(msg, call. = FALSE)
+}
+```
+
+# coverage policy settings
+```{r coverage-policy}
+# ------------------------------------------------------------
+# Coverage-dependent analysis policy
+# ------------------------------------------------------------
+
+# Safe param handling
+  cov_group <- params$cov_group
+  
+  if (is.null(cov_group) || length(cov_group) == 0) {
+    stop("params$cov_group is missing. It must be set via Nextflow.")
+  }
+
+cov_policy <- list()
+
+if (cov_group == "1-3") {
+
+  # -------------------------
+  # Run control
+  # -------------------------
+  cov_policy$run_cpg  <- TRUE    # exploratory CpG-level analysis
+  cov_policy$run_tile <- TRUE    # rely more on DMRs than DMCs
+
+  # -------------------------
+  # methylKit::methRead()
+  # -------------------------
+  cov_policy$min_read_count <- 1  # load raw data for descriptive stats
+
+  # -------------------------
+  # Coverage filtering
+  # -------------------------
+  cov_policy$lo_count <- 1
+  cov_policy$hi_perc  <- 99.9     # remove extreme high-coverage outliers
+
+  # -------------------------
+  # Normalization
+  # -------------------------
+  cov_policy$normalize_method <- "median"
+
+  # -------------------------
+  # Tiling (DMR-based analysis)
+  # -------------------------
+  cov_policy$tile_size    <- 1000  # 1000-2000
+  cov_policy$tile_step    <- 1000  # 1000-2000
+  cov_policy$tile_min_CpG <- 5     # relaxed CpG requirement (3-5 for 1x)
+  cov_policy$tile_lo_count  <-6  # 10-15
+
+  # -------------------------
+  # Variability filtering (SD-based)
+  # -------------------------
+  cov_policy$run_sd_filter <- FALSE
+  cov_policy$sd_cutoff_cpg  <- NULL   # adjust based on histogram inspection
+  cov_policy$sd_cutoff_tile <- NULL
+
+} else if (cov_group == "3-5") {
+
+  # -------------------------
+  # Run control
+  # -------------------------
+  cov_policy$run_cpg  <- TRUE      # reference CpG analysis
+  cov_policy$run_tile <- TRUE      # DMR-focused
+
+  # -------------------------
+  # methylKit::methRead()
+  # -------------------------
+  cov_policy$min_read_count <- 1
+
+  # -------------------------
+  # Coverage filtering
+  # -------------------------
+  cov_policy$lo_count <- 2
+  cov_policy$hi_perc  <- 99.9
+
+  # -------------------------
+  # Normalization
+  # -------------------------
+  cov_policy$normalize_method <- "median"
+
+  # -------------------------
+  # Tiling
+  # -------------------------
+  cov_policy$tile_size    <- 1000
+  cov_policy$tile_step    <- 1000
+  cov_policy$tile_min_CpG <- 5     # 5-10
+
+  # -------------------------
+  # Variability filtering
+  # -------------------------
+  cov_policy$run_sd_filter <- FALSE
+  cov_policy$sd_cutoff_cpg  <- NULL
+  cov_policy$sd_cutoff_tile <- NULL
+
+} else if (cov_group == "5-10") {
+
+  # -------------------------
+  # Run control
+  # -------------------------
+  cov_policy$run_cpg  <- TRUE      # high-confidence reference
+  cov_policy$run_tile <- TRUE      # primary DMR detection
+
+  # -------------------------
+  # methylKit::methRead()
+  # -------------------------
+  cov_policy$min_read_count <- 1
+
+  # -------------------------
+  # Coverage filtering
+  # -------------------------
+  cov_policy$lo_count <- 5        # 4-5
+  cov_policy$hi_perc  <- 99.9
+
+  # -------------------------
+  # Normalization
+  # -------------------------
+  cov_policy$normalize_method <- "median"
+
+  # -------------------------
+  # Tiling (overlapping to capture subtle differences)
+  # -------------------------
+  cov_policy$tile_size    <- 1000
+  cov_policy$tile_step    <- 500   # overlap improves sensitivity
+  cov_policy$tile_min_CpG <- 10    # 8-10
+
+  # -------------------------
+  # Variability filtering
+  # -------------------------
+  cov_policy$run_sd_filter <- FALSE
+  cov_policy$sd_cutoff_cpg  <- NULL
+  cov_policy$sd_cutoff_tile <- NULL
+  
+} else if (cov_group == ">10") {
+  # -------------------------
+  # Run control
+  # -------------------------
+  cov_policy$run_cpg  <- TRUE      # high-confidence reference
+  cov_policy$run_tile <- TRUE      # primary DMR detection
+
+  # -------------------------
+  # methylKit::methRead()
+  # -------------------------
+  cov_policy$min_read_count <- 1
+
+  # -------------------------
+  # Coverage filtering
+  # -------------------------
+  cov_policy$lo_count <- 10       # 8-10
+  cov_policy$hi_perc  <- 99.9
+
+  # -------------------------
+  # Normalization
+  # -------------------------
+  cov_policy$normalize_method <- "median"
+
+  # -------------------------
+  # Tiling (overlapping to capture subtle differences)
+  # -------------------------
+  cov_policy$tile_size    <- 500
+  cov_policy$tile_step    <- 500   # overlap improves sensitivity
+  cov_policy$tile_min_CpG <- 10    # 10-15
+
+  # -------------------------
+  # Variability filtering
+  # -------------------------
+  cov_policy$run_sd_filter <- TRUE
+  cov_policy$sd_cutoff_cpg  <- 2
+  cov_policy$sd_cutoff_tile <- 2
+
+} else {
+  fatal(
+  sprintf("Invalid cov_group: '%s'. Choose one of: '1-3', '3-5', '5-10', '>10'",
+          cov_group),
+  logfile
+)
+}
+
+```
+
+```{r}
+
+log_message("---- Coverage policy (resolved) ----", logfile)
+
+for (nm in names(cov_policy)) {
+  log_message(sprintf("%-20s : %s", nm, toString(cov_policy[[nm]])), logfile)
+}
+
+log_message("-----------------------------------", logfile)
+
+#---optional param overide----
+if (!is.null(params$override_lo_count)) {
+
+  cov_policy$lo_count <- params$override_lo_count
+  log_message(paste( "Workflow1 override: lo_count set to", cov_policy$lo_count), logfile)
+
+  }
+
+
+#---- Normalize integer-based coverage policy field----
+## specifically used for non-interactive R run by nextflow
+cov_policy <- within(cov_policy, {
+  min_read_count <- as.integer(min_read_count)  # methRead
+  lo_count       <- as.integer(lo_count)        # coverage filter
+  tile_size      <- as.integer(tile_size)       # tiling
+  tile_step      <- as.integer(tile_step)       # tiling
+  tile_min_CpG   <- as.integer(tile_min_CpG)    # tiling
+  min_per_group  <- as.integer(min_per_group)   # unite
+})
+
+stopifnot(
+  is.integer(cov_policy$min_read_count),
+  cov_policy$min_read_count >= 1L,
+  is.integer(cov_policy$lo_count),
+  is.integer(cov_policy$tile_size),
+  is.integer(cov_policy$tile_step),
+  is.integer(cov_policy$tile_min_CpG),
+  is.integer(cov_policy$min_per_group)
+)
+
+```
+
+
+# subset samplesheet
+```{r, message=TRUE}
+# read master samplesheet
+samplesheet <- read.csv(params$samplesheet)
+
+# resolve file paths: from analysis_dir to input_dir
+samplesheet$file <- file.path(params$input_dir, samplesheet$file)
+
+log_message("===Sample Subsetting===", logfile)
+log_message(paste0("subset_exp: ", params$subset_exp), logfile)
+log_message(paste0("sample_type: ", params$sample_type), logfile)
+log_message(paste0("raw genes_to_keep: ", params$genes_to_keep), logfile)
+
+# list handlling
+genes_to_keep <- strsplit(params$genes_to_keep, ",\\s*")[[1]]
+log_message(paste0("parsed genes_to_keep: ", paste(genes_to_keep, collapse=",")), logfile)
+
+# subset samples of interests
+if(!is.null(params$subset_exp)) {
+  samplesheet <- samplesheet %>% 
+    filter(exp == params$subset_exp,                            #exp
+           type == params$sample_type,                          #sample type
+           gene %in% genes_to_keep,
+           median_cov > params$min_cov)                         #median coverage
+           
+}
+
+# Check file existence and report
+missing_files <- samplesheet$file[!file.exists(samplesheet$file)]
+
+if (length(missing_files) > 0) {
+   fatal(paste("Missing input files:",paste(missing_files, collapse = "\n"),sep = "\n"), logfile)
+  }
+# export
+readr::write_csv(samplesheet, file.path(tables_dir, paste0("samplesheet_checked_", params$analysis_name, ".csv")))
+```
+
+# process 3: run qc
+```{r run_qc}
+# ===============================
+#  RUN QC (QC plots)
+# ===============================
+
+  log_message("===Run QC===", logfile)
+
+  # resolve input path
+  input_rds <- file.path(params$workflow1_dir, "rds")
+
+  # count_cpgs helper
+  count_cpgs <- function(obj) {
+    if (inherits(obj, "methylRawListDB")) {
+      return(sum(vapply(obj, function(x) x@num.records, numeric(1))))
+    }
+    if (inherits(obj, c("methylBaseDB", "methylRawDB"))) return(obj@num.records)
+    if (inherits(obj, c("methylBase", "methylRaw")))    return(nrow(obj))
+    fatal(paste("Unsupported object type:", paste(class(obj), collapse = ", ")), logfile)
+  }
+
+  ## ---- CpG QC ----
+  if (isTRUE(cov_policy$run_cpg)) {
+
+    sd_file <- file.path(input_rds, paste0(params$analysis_name, "_SDfiltered.rds"))
+    log_message("Loading SDfiltered RDS for CpG QC", logfile)
+    meth_sd_filtered <- readRDS(sd_file)
+    log_message(paste0("SDfiltered class: ", class(meth_sd_filtered)), logfile)
+
+    log_message("Starting CpG QC plots", logfile)
+
+    # subset for QC
+    set.seed(1)
+    n_sub <- min(200000, count_cpgs(meth_sd_filtered))
+
+    if (inherits(meth_sd_filtered, "methylBaseDB")) {
+      subset_idx <- sort(sample(seq_len(count_cpgs(meth_sd_filtered)), n_sub))
+      meth_qc    <- meth_sd_filtered[subset_idx, ]
+      pm_sub     <- percMethylation(meth_qc)
+    } else {
+      log_message("methylBase detected: using matrix-level subsampling for QC", logfile)
+      pm_full    <- percMethylation(meth_sd_filtered)
+      subset_idx <- sort(sample(nrow(pm_full), n_sub))
+      pm_sub     <- pm_full[subset_idx, ]
+      rm(pm_full); gc()
+      meth_qc    <- NULL
+    }
+
+    # remove all-NA rows then impute
+    any_covered <- rowSums(!is.na(pm_sub)) > 0
+    pm_sub <- pm_sub[any_covered, ]
+    log_message(paste0("pm_sub: removed ", sum(!any_covered), " all-NA CpGs"), logfile)
+    rm(any_covered)
+    pm_sub[is.na(pm_sub)] <- rowMeans(pm_sub, na.rm = TRUE)
+    log_message(paste0("pm_sub: NA imputed, final size: ", nrow(pm_sub), " CpGs"), logfile)
+    log_message(paste("QC subset size:", nrow(pm_sub)), logfile)
+
+    # occupancy diagnostics
+    log_message("Starting united CpG occupancy / NA diagnostics", logfile)
+    if (!is.null(meth_qc)) {
+      cpg_data <- getData(meth_qc)
+      cov_cols <- grep("^coverage", colnames(cpg_data), value = TRUE)
+      na_counts <- sapply(cov_cols, function(x) sum(is.na(cpg_data[[x]])))
+      log_message(paste0("CpG NA counts across samples: Min=", min(na_counts),
+                         ", Median=", median(na_counts), ", Max=", max(na_counts)), logfile)
+      occupancy <- rowSums(!is.na(cpg_data[, cov_cols]))
+      occ_summary <- summary(occupancy)
+      log_message(paste0("CpG occupancy: Min=", occ_summary["Min."],
+                         ", Median=", occ_summary["Median"], ", Max=", occ_summary["Max."]), logfile)
+      rm(cpg_data, cov_cols, na_counts, occupancy, occ_summary); gc()
+    } else {
+      na_counts_pm <- colSums(is.na(pm_sub))
+      log_message(paste0("CpG NA counts across samples: Min=", min(na_counts_pm),
+                         ", Median=", median(na_counts_pm), ", Max=", max(na_counts_pm)), logfile)
+      occupancy_pm <- rowSums(!is.na(pm_sub))
+      occ_sum <- summary(occupancy_pm)
+      log_message(paste0("CpG occupancy: Min=", occ_sum["Min."],
+                         ", Median=", occ_sum["Median"], ", Max=", occ_sum["Max."]), logfile)
+      rm(na_counts_pm, occupancy_pm, occ_sum); gc()
+    }
+
+    # SD histogram
+    if (isTRUE(cov_policy$run_sd_filter)) {
+      log_message("plot SD histogram", logfile)
+      unite_file <- file.path(input_rds, paste0(params$analysis_name, "_unite.rds"))
+      meth_unite_tmp <- readRDS(unite_file)
+      set.seed(1)
+      n_sub_sd <- min(200000, count_cpgs(meth_unite_tmp))
+      subset_idx_sd <- sort(sample(seq_len(count_cpgs(meth_unite_tmp)), n_sub_sd))
+      meth_sd_qc <- meth_unite_tmp[subset_idx_sd, ]
+      pm  <- percMethylation(meth_sd_qc)
+      sds <- matrixStats::rowSds(as.matrix(pm))
+      rm(meth_unite_tmp, meth_sd_qc, pm); gc()
+      hist_file <- file.path(figures_dir, paste0("QC_SDhist_cpg_", params$analysis_name, ".pdf"))
+      pdf(hist_file, width = 8, height = 4)
+      hist(sds, breaks = 50, main = paste0("SD distribution: ", params$analysis_name),
+           xlab = "SD of % methylation", ylab = "CpG count", col = "grey80", border = "white")
+      abline(v = cov_policy$sd_cutoff_cpg, col = ref_col, lwd = 2, lty = 2)
+      dev.off()
+    } else {
+      log_message("Skipping SD histogram", logfile)
+      log_message("Plotting Correlation, Clustering, PCA and Boxplot", logfile)
+    }
+
+    # correlation
+    corr_file <- file.path(figures_dir, paste0("QC_correlation_cpg_", params$analysis_name, ".pdf"))
+    pdf(corr_file, width = 7, height = 7)
+    if (!is.null(meth_qc)) {
+      corr_mat <- getCorrelation(meth_qc, plot = TRUE, method = "pearson")
+    } else {
+      log_message("Correlation: using imputed pm_sub", logfile)
+      corr_mat <- cor(pm_sub, method = "pearson")
+      corr_df  <- reshape2::melt(corr_mat)
+      print(ggplot(corr_df, aes(Var1, Var2, fill = value)) +
+        geom_tile() +
+        geom_text(aes(label = round(value, 2)), size = 3) +
+        scale_fill_gradient2(low = "blue", mid = "white", high = "red",
+                             midpoint = 0.5, limits = c(0, 1)) +
+        theme_bw() +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+        labs(title = params$analysis_name, x = "", y = "", fill = "Pearson r"))
+    }
+    dev.off()
+
+    # clustering
+    clust_file <- file.path(figures_dir, paste0("QC_cluster_cpg_", params$analysis_name, ".pdf"))
+    pdf(clust_file, width = 7, height = 7)
+    par(mar = c(10, 4, 4, 2) + 0.1)
+    if (!is.null(meth_qc)) {
+      clusterSamples(meth_qc, dist = "correlation", method = "ward.D2", plot = TRUE)
+    } else {
+      log_message("Clustering: using imputed pm_sub", logfile)
+      dist_mat <- as.dist(1 - cor(pm_sub, method = "pearson"))
+      hc <- hclust(dist_mat, method = "ward.D2")
+      plot(hc, main = paste0("Sample clustering: ", params$analysis_name),
+           xlab = "", sub = "", cex = 0.8)
+      rm(dist_mat, hc); gc()
+    }
+    dev.off()
+
+    # PCA
+    nsamp <- nrow(samplesheet)
+    if (nsamp < 3) {
+      log_message("PCA skipped: fewer than 3 samples", logfile)
+    } else {
+      pm <- if (!is.null(meth_qc)) percMethylation(meth_qc) else pm_sub
+      pm[is.na(pm)]  <- rowMeans(pm, na.rm = TRUE)
+      pm[is.nan(pm)] <- 50
+      row_vars  <- apply(pm, 1, function(x) var(x, na.rm = TRUE))
+      keep_rows <- !is.na(row_vars) & row_vars > 0
+      if (any(!keep_rows)) log_message(paste("PCA: removing zero-variance CpGs:", sum(!keep_rows)), logfile)
+      pm  <- pm[keep_rows, , drop = FALSE]
+      pca <- prcomp(t(pm), scale. = TRUE)
+      var_expl <- round(summary(pca)$importance[2, 1:2] * 100, 1)
+      df_pca <- data.frame(
+        PC1    = pca$x[, 1],
+        PC2    = pca$x[, 2],
+        Sample = colnames(pm),
+        Group  = as.factor(samplesheet$genotype)
+      )
+      pca_file <- file.path(figures_dir, paste0("QC_PCA_cpg_", params$analysis_name, ".pdf"))
+      ggsave(pca_file,
+        ggplot(df_pca, aes(PC1, PC2, color = Group, label = Sample)) +
+          geom_point() + ggrepel::geom_text_repel() +
+          xlab(paste0("PC1 (", var_expl[1], "%)")) +
+          ylab(paste0("PC2 (", var_expl[2], "%)")) +
+          theme_bw(),
+        width = 7, height = 6)
+    }
+
+    # boxplot
+    meth_mat     <- if (!is.null(meth_qc)) percMethylation(meth_qc) else pm_sub
+    sample_groups <- samplesheet$genotype
+
+    group_levels  <- c(unique(sample_groups[sample_groups != params$treatment]), params$treatment)
+    col_sample    <- setNames(workflow_colors(factor(unique(sample_groups))),
+                              unique(sample_groups))[sample_groups]
+    group_order   <- order(factor(sample_groups, levels = group_levels))
+    meth_mat_ord  <- meth_mat[, group_order, drop = FALSE]
+
+    boxplot_file_sample <- file.path(figures_dir, paste0("QC_Boxplot_meth_per_sample_cpg_", params$analysis_name, ".pdf"))
+    pdf(boxplot_file_sample, width = 10, height = 6)
+    par(mar = c(10, 4, 4, 2) + 0.1)
+    boxplot(meth_mat_ord, names = colnames(meth_mat_ord), las = 2, col = col_sample[group_order],
+            main = "Methylation % per sample (CpG)", ylab = "Methylation (%)")
+    dev.off()
+
+    
+    group_list <- split(seq_along(sample_groups), factor(sample_groups, levels = group_levels))
+
+    boxplot_file_group <- file.path(figures_dir, paste0("QC_Boxplot_meth_per_group_cpg_", params$analysis_name, ".pdf"))
+    pdf(boxplot_file_group, width = 8, height = 6)
+    boxplot(lapply(group_list, function(idx) as.vector(meth_mat[, idx, drop = FALSE])),
+            names = names(group_list), col = workflow_colors(factor(names(group_list), levels = group_levels)),
+            las = 2, main = "Methylation % per group (CpG)", ylab = "Methylation (%)")
+    dev.off()
+
+    log_message("========== FINISHED CpG QC ==========", logfile)
+
+  } # end run_cpg QC
+
+  ## ---- Tile QC ----
+  if (isTRUE(cov_policy$run_tile)) {
+
+    sd_file_tile <- file.path(input_rds, paste0(params$analysis_name, "_tile_SDfiltered.rds"))
+    log_message("Loading tile SDfiltered RDS for tile QC", logfile)
+    meth_sd_filtered_tile <- readRDS(sd_file_tile)
+
+    # tile occupancy diagnostics
+    log_message("Starting united tile occupancy / NA diagnostics", logfile)
+    tile_united_file <- file.path(input_rds, paste0(params$analysis_name, "_tile_united.rds"))
+    meth_tile_united <- readRDS(tile_united_file)
+    tile_data <- getData(meth_tile_united)
+    cov_cols  <- grep("^coverage", colnames(tile_data), value = TRUE)
+    na_counts <- sapply(cov_cols, function(x) sum(is.na(tile_data[[x]])))
+    log_message(paste0("Tile NA counts: Min=", min(na_counts),
+                       ", Median=", median(na_counts), ", Max=", max(na_counts)), logfile)
+    occupancy   <- rowSums(!is.na(tile_data[, cov_cols]))
+    occ_summary <- summary(occupancy)
+    log_message(paste0("Tile occupancy: Min=", occ_summary["Min."],
+                       ", Median=", occ_summary["Median"], ", Max=", occ_summary["Max."]), logfile)
+    rm(tile_data, cov_cols, na_counts, occupancy, occ_summary, meth_tile_united); gc()
+
+    # SD histogram
+    if (isTRUE(cov_policy$run_sd_filter)) {
+      meth_tile_united_tmp <- readRDS(tile_united_file)
+      pm  <- percMethylation(meth_tile_united_tmp)
+      sds <- matrixStats::rowSds(as.matrix(pm))
+      rm(meth_tile_united_tmp, pm); gc()
+      hist_file <- file.path(figures_dir, paste0("QC_SDhist_tile_", params$analysis_name, ".pdf"))
+      pdf(hist_file, width = 8, height = 4)
+      hist(sds, breaks = 50, main = paste0("SD distribution tile: ", params$analysis_name),
+           xlab = "SD of % methylation", ylab = "tile count", col = "grey80", border = "white")
+      abline(v = cov_policy$sd_cutoff_tile, col = ref_col, lwd = 2, lty = 2)
+      dev.off()
+    } else {
+      log_message("Skipping SD histogram", logfile)
+      log_message("Plotting Correlation, Clustering, PCA and Boxplot", logfile)
+    }
+
+    # correlation
+    corr_file <- file.path(figures_dir, paste0("QC_correlation_tile_", params$analysis_name, ".pdf"))
+    pdf(corr_file, width = 7, height = 7)
+    corr_mat <- getCorrelation(meth_sd_filtered_tile, plot = TRUE, method = "pearson")
+    dev.off()
+
+    # clustering
+    clust_file <- file.path(figures_dir, paste0("QC_cluster_tile_", params$analysis_name, ".pdf"))
+    pdf(clust_file, width = 7, height = 7)
+    par(mar = c(10, 4, 4, 2) + 0.1)
+    clusterSamples(meth_sd_filtered_tile, dist = "correlation", method = "ward.D2", plot = TRUE)
+    dev.off()
+
+    log_message("Skipped PCA, PCASamples is unstable for tile-level data", logfile)
+
+    # boxplot
+    meth_mat      <- percMethylation(meth_sd_filtered_tile)
+    sample_groups <- samplesheet$genotype
+
+
+    col_sample    <- setNames(workflow_colors(factor(unique(sample_groups))),
+                              unique(sample_groups))[sample_groups]
+    group_order   <- order(factor(sample_groups, levels = group_levels))
+    meth_mat_ord  <- meth_mat[, group_order, drop = FALSE]
+
+    boxplot_file_sample <- file.path(figures_dir, paste0("QC_Boxplot_meth_per_sample_tile_", params$analysis_name, ".pdf"))
+    pdf(boxplot_file_sample, width = 10, height = 6)
+    par(mar = c(10, 4, 4, 2) + 0.1)
+    boxplot(meth_mat_ord, names = colnames(meth_mat_ord), las = 2, col = col_sample[group_order],
+            main = "Methylation % per sample (tile)", ylab = "Methylation (%)")
+    dev.off()
+
+
+    df_long <- data.frame(
+      methylation = as.vector(meth_mat),
+      group       = rep(sample_groups, each = nrow(meth_mat))
+    )
+    boxplot_file_group <- file.path(figures_dir, paste0("QC_Boxplot_meth_per_group_tile_", params$analysis_name, ".pdf"))
+    pdf(boxplot_file_group, width = 8, height = 6)
+
+    df_long$group <- factor(df_long$group, levels = group_levels)
+    boxplot(methylation ~ group, data = df_long, las = 2,
+            col = workflow_colors(factor(group_levels, levels = group_levels)),
+            main = "Methylation % per group (tile)", ylab = "Methylation (%)")
+    dev.off()
+
+    log_message("========== FINISHED Tile QC ==========", logfile)
+
+  } # end run_tile QC
+
+  log_message("========== RUN QC COMPLETE ==========", logfile)
+
+```
+
+
+# Logging
+```{r logging, include=FALSE}
+# 1. Record session environment
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(logs_dir, "sessionInfo_workflow1c.txt")
+)
+
+# 2. Record user parameters
+yaml::write_yaml(
+  as.list(params),
+  file.path(logs_dir, "workflow1c_params.yaml")
+)
+
+# 3. Record workflow completion & outputs
+output_paths <- list(
+  Tables  = tables_dir,
+  Figures = figures_dir
+)
+for (nm in names(output_paths)) {
+  log_message(paste(nm, "saved to:", output_paths[[nm]]), logfile)
+}
+
+log_message("========== Workflow 1c QC completed successfully ==========", logfile)
+```
+

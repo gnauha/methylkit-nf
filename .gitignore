@@ -1,0 +1,30 @@
+# Nextflow
+work/
+.nextflow/
+.nextflow.log*
+results/
+trace*.txt
+timeline*.html
+report*.html
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+*.rds
+*.RDS
+*.html
+*_cache/
+*_files/
+
+# data (never commit data)
+data/
+*.cov
+*.cov.gz
+*.bam
+*.bed
+*.csv
+!assets/*.csv
+
+# OS
+.DS_Store
